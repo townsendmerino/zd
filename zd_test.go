@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -308,76 +309,81 @@ func TestSSHTransportAndInjectionGuards(t *testing.T) {
 	// 2. Build real cmd/zd binary and test SyncSSH Push & Pull over local rsh wrapper (including spaces & quotes in path!).
 	tmp := t.TempDir()
 	zdBin := filepath.Join(tmp, "zd_bin")
+	if runtime.GOOS == "windows" {
+		zdBin += ".exe"
+	}
 	buildCmd := exec.Command("go", "build", "-o", zdBin, "./cmd/zd")
 	buildCmd.Env = append(os.Environ(), "GOWORK=off")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build cmd/zd: %v\n%s", err, string(out))
 	}
 
-	// Fake rsh script: receives (`--`, host, remoteCmdString) -> executes `sh -c remoteCmdString` locally.
-	rshScript := filepath.Join(tmp, "fake_rsh.sh")
-	scriptBody := "#!/bin/sh\nif [ \"$1\" = \"--\" ]; then shift; fi\nhost=\"$1\"\nshift\nexec sh -c \"$@\"\n"
-	if err := os.WriteFile(rshScript, []byte(scriptBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	srcDir := filepath.Join(tmp, "src_local")
-	remotePushDir := filepath.Join(tmp, "remote dir 'quoted'")
-	pullLocalDir := filepath.Join(tmp, "pulled_local")
-
-	for _, d := range []string{srcDir, remotePushDir, pullLocalDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+	if runtime.GOOS != "windows" {
+		// Fake POSIX rsh script: receives (`--`, host, remoteCmdString) -> executes `sh -c remoteCmdString` locally.
+		rshScript := filepath.Join(tmp, "fake_rsh.sh")
+		scriptBody := "#!/bin/sh\nif [ \"$1\" = \"--\" ]; then shift; fi\nhost=\"$1\"\nshift\nexec sh -c \"$@\"\n"
+		if err := os.WriteFile(rshScript, []byte(scriptBody), 0o755); err != nil {
 			t.Fatal(err)
 		}
-	}
 
-	payloadA := bytes.Repeat([]byte("alpha line for ssh transport\n"), 600)
-	payloadB := bytes.Repeat([]byte("beta payload moved across dirs\n"), 500)
-	if err := os.WriteFile(filepath.Join(remotePushDir, "old_loc.txt"), payloadB, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(remotePushDir, "stale.txt"), []byte("delete me"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), payloadA, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(srcDir, "sub"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(srcDir, "sub/moved.txt"), payloadB, 0o644); err != nil {
-		t.Fatal(err)
-	}
+		srcDir := filepath.Join(tmp, "src_local")
+		remotePushDir := filepath.Join(tmp, "remote dir 'quoted'")
+		pullLocalDir := filepath.Join(tmp, "pulled_local")
 
-	// Push: local -> testuser@localhost:<remotePushDir>
-	pushSt, err := SyncSSH(srcDir, "testuser@localhost:"+remotePushDir,
-		WithRemoteShell(rshScript),
-		WithRemoteBinary(zdBin),
-		WithDelete(true),
-		WithWorkers(2),
-	)
-	if err != nil {
-		t.Fatalf("SyncSSH push: %v", err)
-	}
-	if pushSt.FilesCloned != 1 || pushSt.TotalWireBytes == 0 {
-		t.Fatalf("unexpected push stats: %+v", pushSt)
-	}
-	assertTreesEqual(t, srcDir, remotePushDir)
+		for _, d := range []string{srcDir, remotePushDir, pullLocalDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
 
-	// Pull: testuser@localhost:<remotePushDir> -> pullLocalDir
-	pullSt, err := SyncSSH("testuser@localhost:"+remotePushDir, pullLocalDir,
-		WithRemoteShell(rshScript),
-		WithRemoteBinary(zdBin),
-		WithDelete(true),
-		WithWorkers(2),
-	)
-	if err != nil {
-		t.Fatalf("SyncSSH pull: %v", err)
+		payloadA := bytes.Repeat([]byte("alpha line for ssh transport\n"), 600)
+		payloadB := bytes.Repeat([]byte("beta payload moved across dirs\n"), 500)
+		if err := os.WriteFile(filepath.Join(remotePushDir, "old_loc.txt"), payloadB, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remotePushDir, "stale.txt"), []byte("delete me"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), payloadA, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(srcDir, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "sub/moved.txt"), payloadB, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Push: local -> testuser@localhost:<remotePushDir>
+		pushSt, err := SyncSSH(srcDir, "testuser@localhost:"+remotePushDir,
+			WithRemoteShell(rshScript),
+			WithRemoteBinary(zdBin),
+			WithDelete(true),
+			WithWorkers(2),
+		)
+		if err != nil {
+			t.Fatalf("SyncSSH push: %v", err)
+		}
+		if pushSt.FilesCloned != 1 || pushSt.TotalWireBytes == 0 {
+			t.Fatalf("unexpected push stats: %+v", pushSt)
+		}
+		assertTreesEqual(t, srcDir, remotePushDir)
+
+		// Pull: testuser@localhost:<remotePushDir> -> pullLocalDir
+		pullSt, err := SyncSSH("testuser@localhost:"+remotePushDir, pullLocalDir,
+			WithRemoteShell(rshScript),
+			WithRemoteBinary(zdBin),
+			WithDelete(true),
+			WithWorkers(2),
+		)
+		if err != nil {
+			t.Fatalf("SyncSSH pull: %v", err)
+		}
+		if pullSt.TotalWireBytes == 0 {
+			t.Fatalf("unexpected pull stats: %+v", pullSt)
+		}
+		assertTreesEqual(t, srcDir, pullLocalDir)
 	}
-	if pullSt.TotalWireBytes == 0 {
-		t.Fatalf("unexpected pull stats: %+v", pullSt)
-	}
-	assertTreesEqual(t, srcDir, pullLocalDir)
 
 	// 3. Test >= 8 MiB read-only mmap fast path in cmd/zd diff & patch!
 	oldLargePath := filepath.Join(tmp, "large_old.bin")

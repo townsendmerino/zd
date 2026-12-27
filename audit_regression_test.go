@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -176,10 +177,12 @@ func TestAudit4HTTP200FallbackPresignedURLAndDowngrade(t *testing.T) {
 	if st.RangeRequests != 1 {
 		t.Fatalf("expected RangeRequests=1 on 200 fallback, got %+v", st)
 	}
-	// Verify executable 0o755 permission was preserved!
-	info, err := os.Stat(localFile)
-	if err != nil || (info.Mode().Perm()&0o111) == 0 {
-		t.Fatalf("expected 0o755 executable bit preserved, got %v", info.Mode())
+	// Verify executable 0o755 permission was preserved on POSIX platforms!
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(localFile)
+		if err != nil || (info.Mode().Perm()&0o111) == 0 {
+			t.Fatalf("expected 0o755 executable bit preserved, got %v", info.Mode())
+		}
 	}
 
 	// Server returning 206 Partial Content WITHOUT Content-Range header must be rejected!
