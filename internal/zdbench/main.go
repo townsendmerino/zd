@@ -39,6 +39,7 @@ type syncRow struct {
 func main() {
 	zzRepo := flag.String("zz-repo", "", "Optional local git repo with v0.1.0 and v0.2.0 tags for Workload 1")
 	binOnly := flag.Bool("bin-only", false, "Run only single-file binary benchmarks")
+	treeOnly := flag.Bool("tree-only", false, "Run only directory sync and bundle benchmarks")
 	flag.Parse()
 
 	fmt.Printf("zd Pareto Benchmark Suite — %s/%s (%d CPUs, SIMD=%v)\n",
@@ -62,14 +63,18 @@ func main() {
 		fmt.Println("\n[Preparing Workload 1: Building real ARM64 CLI release pair (v1 -> v2)...]")
 		v1BinSmall, v2BinSmall = buildSmallRealCLIPair(workDir)
 	}
-	runBinaryBenchmark("Workload 1: Real Compiled ARM64 CLI Upgrade (v1 -> v2)", v1BinSmall, v2BinSmall, workDir)
+	if !*treeOnly {
+		runBinaryBenchmark("Workload 1: Real Compiled ARM64 CLI Upgrade (v1 -> v2)", v1BinSmall, v2BinSmall, workDir)
+	}
 
 	// -------------------------------------------------------------------------
 	// WORKLOAD 2: Large Real ARM64 Go Toolchain Binary Update
 	// -------------------------------------------------------------------------
 	fmt.Println("\n[Preparing Workload 2: Building large real ARM64 Go multi-service binary v1 -> v2...]")
 	v1BinLarge, v2BinLarge := buildLargeRealGoBinaryPair(workDir)
-	runBinaryBenchmark("Workload 2: Large ARM64 Server/Toolchain Binary Update (v1 -> v2)", v1BinLarge, v2BinLarge, workDir)
+	if !*treeOnly {
+		runBinaryBenchmark("Workload 2: Large ARM64 Server/Toolchain Binary Update (v1 -> v2)", v1BinLarge, v2BinLarge, workDir)
+	}
 
 	if *binOnly {
 		return
@@ -452,10 +457,12 @@ func buildGoSrcReleasePair(workDir string) (string, string, int64, int) {
 			if err != nil {
 				return nil
 			}
+			baseMT := time.Unix(1700000000, 0).UTC()
 			for _, dstBase := range []string{v1, v2} {
 				dstP := filepath.Join(dstBase, rel)
 				must(os.MkdirAll(filepath.Dir(dstP), 0o755))
 				must(os.WriteFile(dstP, b, 0o644))
+				must(os.Chtimes(dstP, baseMT, baseMT))
 			}
 			allFiles = append(allFiles, rel)
 			totalBytes += int64(len(b))
@@ -532,8 +539,12 @@ func buildMixedSDKPair(workDir, sBin1, sBin2, lBin1, lBin2, srcV1, srcV2 string)
 	cpFile := func(src, dst string, mode os.FileMode) int64 {
 		b, err := os.ReadFile(src)
 		must(err)
+		st, err := os.Stat(src)
+		must(err)
 		must(os.MkdirAll(filepath.Dir(dst), 0o755))
 		must(os.WriteFile(dst, b, mode))
+		mt := st.ModTime().UTC()
+		must(os.Chtimes(dst, mt, mt))
 		return int64(len(b))
 	}
 
@@ -613,7 +624,11 @@ func cloneDirTree(src, dst string) {
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
-			return os.WriteFile(target, b, info.Mode().Perm())
+			if err := os.WriteFile(target, b, info.Mode().Perm()); err != nil {
+				return err
+			}
+			mt := info.ModTime().UTC()
+			return os.Chtimes(target, mt, mt)
 		}
 		return nil
 	})

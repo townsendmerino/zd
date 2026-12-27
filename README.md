@@ -31,13 +31,13 @@
 ## Highlights
 
 - **Zero external dependencies:** Pure Go standard library only (`CGO_ENABLED=0`), compiling cleanly across macOS, Linux, Windows, BSD, and 32-bit or big-endian architectures.
-- **Smaller & 6–21× faster than `bsdiff`, with 1.7–3.0× lower Peak RSS:** Replaces `bsdiff`'s single-threaded `17×` suffix sort with an 8-partition parallel 12-byte anchor index, `±32 KiB` L2 hash table, sampled ARM64/x86-64 branch pre-filtering, 64-bit SWAR zero-byte alignment scoring, and 5-stream sparse residual coding—while **`zd -1` applies patches at 1.59–2.08 GB/s**.
-- **Move- & refactor-aware directory deltas and sync:** Automatically clones renamed, moved, or swapped files across directories for **0 wire bytes**, pairs relocated *and* edited files via FastCDC chunk-overlap similarity, and compresses tree-wide residuals solidly.
+- **Smaller & 17–33× faster than `bsdiff`, with 2.3–3.3× lower Peak RSS:** Replaces `bsdiff`'s single-threaded `17×` suffix sort with a 16-partition parallel 12-byte tag-filtered anchor index, `±32 KiB` L2 neighborhood table, zero-heap sampled ARM64/x86-64 branch pre-filtering, 64-bit SWAR zero-byte alignment scoring, and 5-stream sparse residual coding—beating `bsdiff` on **both** small and large compiled binaries while **`zd -1` applies patches at 1.86–2.27 GB/s** (`zd -2` at `138–349 MB/s`).
+- **Move- & refactor-aware directory deltas and sync:** Automatically clones renamed, moved, or swapped files across directories for **0 wire bytes**, pairs relocated *and* edited files via 8×-unrolled Gear-hash FastCDC chunk-overlap similarity, and compresses tree-wide residuals solidly.
 - **Two production remote sync modes:**
-  1. **OpenSSH 2-RTT push & pull (`zd sync local/ user@host:/srv/app`):** Transfers up to **6× fewer wire bytes** than `rsync -az`.
+  1. **OpenSSH 2-RTT push & pull (`zd sync local/ user@host:/srv/app`):** Up to **3.3× faster** and **1.4–1.8× smaller** on incremental release trees (up to **7× smaller** on heavy package refactors) than `rsync -az`.
   2. **Stateless HTTP/HTTPS `Range` sync (`zd sync https://cdn.example.com/release/ ./local`):** `zsync`-style static CDN/S3 sync using compact `.zdi` / `.zdmanifest` sidecars—no custom server daemon required.
-- **Optional Go 1.26+ hardware SIMD:** Building with `GOEXPERIMENT=simd` enables ARM64 NEON or runtime-detected AMD64 AVX2 acceleration for 16-lane `Cdf16` rANS probability mixing while producing bit-identical patches across all platforms.
-- **Defense-in-depth security:** Hardware Castagnoli CRC-32C + SHA-256 integrity checks, `os.OpenRoot` symlink-confined extraction, atomic sibling temp-file writes, `https`→`http` downgrade blocking, strict `206 Content-Range` validation, and `SIGBUS`-free library I/O.
+- **Optional Go 1.27+ hardware SIMD:** Building with `GOEXPERIMENT=simd` enables ARM64 NEON or runtime-detected AMD64 AVX2 acceleration for 16-lane `Cdf16` rANS probability mixing while producing bit-identical patches across all platforms.
+- **Defense-in-depth security:** Hardware Castagnoli CRC-32C + SHA-256 integrity checks (including base-tree and referenced base-content `SHA-256-128` verification on directory patches), `os.OpenRoot` symlink-confined extraction, case-insensitive collision guards, atomic `O_EXCL` / sibling temp-file writes, `https`→`http` downgrade blocking, strict `206 Content-Range` validation, and `SIGBUS`-free library I/O.
 
 ---
 
@@ -56,7 +56,7 @@ go get github.com/townsendmerino/zd@latest
 # Standard portable build:
 go install github.com/townsendmerino/zd/cmd/zd@latest
 
-# With Go 1.26+ hardware SIMD acceleration (ARM64 NEON / AMD64 AVX2):
+# With Go 1.27+ hardware SIMD acceleration (ARM64 NEON / AMD64 AVX2):
 GOEXPERIMENT=simd go install github.com/townsendmerino/zd/cmd/zd@latest
 ```
 
@@ -77,9 +77,9 @@ scoop install zd
 
 | Primitive / Format | Core Algorithms | Primary Use Case |
 |---|---|---|
-| **Single-File Patch (`ZDP1`)** | Sampled bijective ARM64 (`B`/`BL`/`ADRP`) & x86-64 (`E8`/`E9`) branch target filtering · 8-partition parallel 12-byte anchor index + `±32 KiB` 2-way 6-byte L2 table · SWAR 8-byte zero-count scoring (`equalBytes64`) · 5-stream sparse residual coding (`quick` at `-1`, 16-lane rANS `lz` / SA-IS `BWT+runs` at `-2`/`-3`) | Self-updating CLI/desktop binaries, container layer or VM image deltas, firmware OTA patches |
-| **Directory Bundle (`ZDD1`)** | Sorted prefix-delta metadata · `0`-byte cross-tree move/copy cloning · FastCDC chunk-overlap similarity auto-pairing · solid tree-wide residual & separated text/binary literal streams | Multi-file SDK, game, or release upgrade bundles without `tar` re-transmission bloat |
-| **2-RTT Wire / SSH Sync (`ZDS1`)** | Parallel SHA-256-128 + CRC-32C receiver manifest · cross-tree move/swap cloning · selective adaptive FastCDC (`1..8 KiB`) signatures *only* for modified files · solid multi-lane delta framing | Fast `rsync` replacement over OpenSSH (`[user@]host:path`, IPv6 `[user@][::1]:/path`, `-e <rsh>`) or custom `net.Conn` / stdio pipes |
+| **Single-File Patch (`ZDP1`)** | Zero-heap sampled bijective ARM64 (`B`/`BL`/`ADRP`) & x86-64 (`E8`/`E9`) branch target filtering · 16-partition parallel 12-byte tag-packed anchor index + `±32 KiB` 2-way 6-byte L2 table · SWAR 8-byte zero-count scoring (`equalBytes64`) · LPT-scheduled 5-stream sparse residual coding (`quick` at `-1`, 16-lane rANS `lz` / SA-IS `BWT+runs` at `-2`/`-3`) | Self-updating CLI/desktop/server binaries, container layer or VM image deltas, firmware OTA patches |
+| **Directory Bundle (`ZDD1`)** | Sorted metadata with `SHA-256-128` base-tree & base-content verification · `0`-byte cross-tree move/copy cloning · FastCDC chunk-overlap similarity auto-pairing · solid tree-wide residual & separated text/binary literal streams | Multi-file SDK, game, or release upgrade bundles without `tar` re-transmission bloat |
+| **2-RTT Wire / SSH Sync (`ZDS1`)** | Streaming `SHA-256-128` receiver manifest · cross-tree move/swap cloning · selective 8×-unrolled adaptive FastCDC (`1..8 KiB`) signatures *only* for modified files · `ReadAt` donor assembly & solid multi-lane delta framing | Fast `rsync` replacement over OpenSSH (`[user@]host:path`, IPv6 `[user@][::1]:/path`, `-e <rsh>`) or custom `net.Conn` / stdio pipes |
 | **Stateless HTTP `Range` (`ZDHI` / `ZDHD`)** | Static `.zdi` (full SHA-256) and `.zdmanifest` FastCDC indexes · coalesced multi-connection HTTP `206 Partial Content` byte-range fetching · single-flight `200 OK` fallback | Updating clients or servers directly from static S3, GCS, Cloudflare R2, or Nginx/CDN buckets |
 
 ---
@@ -157,19 +157,19 @@ httpStats, err := zd.SyncHTTPDir("https://cdn.example.com/releases/latest/", "./
 
 ```text
 Usage:
-  zd diff       [-1|-2|-3] [-j N] <old_file> <new_file> <patch.zd>
-  zd patch      [-j N]            <old_file> <patch.zd> <out_file>
-  zd dir-diff   [-1|-2|-3] [-j N] <old_dir>  <new_dir>  <patch.zdd>
-  zd dir-patch  [-j N] [--delete] <old_dir>  <patch.zdd> <out_dir>
-  zd sync       [-1|-2|-3] [-j N] [--delete] [-e ssh] <src> <dst>
+  zd diff       [-1|-2|-3] [-j N] [--max-memory-mb M] [-q] <old_file> <new_file> <patch.zd>
+  zd patch      [-j N] [--max-memory-mb M] [-q]            <old_file> <patch.zd> <out_file>
+  zd dir-diff   [-1|-2|-3] [-j N] [--max-memory-mb M] [-q] <old_dir>  <new_dir>  <patch.zdd>
+  zd dir-patch  [-j N] [--delete] [--max-memory-mb M] [-q] <old_dir>  <patch.zdd> <out_dir>
+  zd sync       [-1|-2|-3] [-j N] [--delete] [-e rsh] [--remote-path bin] [--max-memory-mb M] [-q] <src> <dst>
                 (supports local paths, [user@]host:path over SSH, and http(s):// static Range sync)
-  zd http-index [-1|-2|-3] [-j N] <file_or_dir> [out_index]
-  zd version                      Print version, toolchain, and SIMD status
-  zd help                         Show this help text
+  zd http-index [-1|-2|-3] [-j N] [--max-memory-mb M] [-q] <file_or_dir> [out_index]
+  zd version                                               Print version, toolchain, and SIMD status
+  zd help                                                  Show this help text
 ```
 
 ```bash
-# Single-file binary diff & 1.6-2.1 GB/s fast patch:
+# Single-file binary diff & 1.9-2.3 GB/s fast patch:
 zd diff -2 app-v1 app-v2 app.zd
 zd patch app-v1 app.zd app-v2-restored
 
@@ -195,39 +195,40 @@ Reproducible via `GOEXPERIMENT=simd go run ./internal/zdbench` (every output ver
 
 | Tool | Patch Size | % of New | Diff Time | Diff MB/s | Patch Time | Patch MB/s |
 |---|---:|---:|---:|---:|---:|---:|
-| **`zd -1` (Fast)** | **1,825.40 KB** | **37.79%** | **50.3 ms** | **94 MB/s** | **3.0 ms** | **1,589 MB/s** |
-| **`zd -2` (Default)** | **1,745.38 KB** | **36.13%** | **227.5 ms** | **21 MB/s** | **56.9 ms** | **83 MB/s** |
-| **`zd -3` (Best)** | **1,738.96 KB** | **36.00%** | **358.6 ms** | **13 MB/s** | **57.0 ms** | **83 MB/s** |
-| `zstd --patch-from -3 -T0` (C) | 2,191.31 KB | 45.36% | 27.3 ms | 173 MB/s | 11.1 ms | 423 MB/s |
-| `zstd --patch-from -19 -T0` (C) | 1,823.43 KB | 37.75% | 1,685.9 ms | 3 MB/s | 11.0 ms | 430 MB/s |
-| `xdelta3 -1` (C) | 2,094.54 KB | 43.36% | 339.4 ms | 14 MB/s | 59.4 ms | 79 MB/s |
-| `xdelta3 -9` (C) | 1,953.28 KB | 40.43% | 629.9 ms | 7 MB/s | 55.9 ms | 84 MB/s |
-| `bsdiff 4.3` / `bspatch` (C) | 1,792.97 KB | 37.12% | 2,371.4 ms | 2 MB/s | 96.0 ms | 49 MB/s |
+| **`zd -1` (Fast)** | **1,829.41 KB** | **37.87%** | **40.5 ms** | **117 MB/s** | **2.5 ms** | **1,862 MB/s** |
+| **`zd -2` (Default)** | **1,734.03 KB** | **35.90%** | **146.0 ms** | **32 MB/s** | **34.2 ms** | **138 MB/s** |
+| **`zd -3` (Best)** | **1,729.10 KB** | **35.79%** | **223.3 ms** | **21 MB/s** | **33.9 ms** | **139 MB/s** |
+| `zstd --patch-from -3 -T0` (C) | 2,191.57 KB | 45.37% | 21.8 ms | 217 MB/s | 10.1 ms | 466 MB/s |
+| `zstd --patch-from -19 -T0` (C) | 1,823.42 KB | 37.75% | 1,763.8 ms | 3 MB/s | 10.9 ms | 434 MB/s |
+| `xdelta3 -1` (C) | 2,094.53 KB | 43.36% | 340.6 ms | 14 MB/s | 57.9 ms | 82 MB/s |
+| `xdelta3 -9` (C) | 1,953.11 KB | 40.43% | 626.3 ms | 8 MB/s | 59.4 ms | 79 MB/s |
+| `bsdiff 4.3` / `bspatch` (C) | 1,792.52 KB | 37.11% | 2,482.5 ms | 2 MB/s | 94.2 ms | 50 MB/s |
 
 #### Workload B: Large ARM64 Server/Toolchain Binary Update (`14.85 MB` → `15.26 MB` Mach-O)
 
 | Tool | Patch Size | % of New | Diff Time | Diff MB/s | Patch Time | Patch MB/s |
 |---|---:|---:|---:|---:|---:|---:|
-| **`zd -1` (Fast)** | **5,468.47 KB** | **35.00%** | **93.8 ms** | **163 MB/s** | **7.3 ms** | **2,077 MB/s** |
-| **`zd -2` (Default)** | **5,184.81 KB** | **33.18%** | **607.8 ms** | **25 MB/s** | **125.5 ms** | **122 MB/s** |
-| **`zd -3` (Best)** | **5,157.20 KB** | **33.01%** | **1,104.6 ms** | **14 MB/s** | **122.5 ms** | **125 MB/s** |
-| `zstd --patch-from -3 -T0` (C) | 6,774.67 KB | 43.36% | 44.0 ms | 346 MB/s | 20.6 ms | 741 MB/s |
-| `zstd --patch-from -19 -T0` (C) | 5,344.40 KB | 34.20% | 8,347.2 ms | 2 MB/s | 26.2 ms | 583 MB/s |
-| `xdelta3 -1` (C) | 6,351.74 KB | 40.65% | 1,239.7 ms | 12 MB/s | 171.3 ms | 89 MB/s |
-| `xdelta3 -9` (C) | 5,789.33 KB | 37.05% | 2,418.6 ms | 6 MB/s | 148.7 ms | 103 MB/s |
-| `bsdiff 4.3` / `bspatch` (C) | 5,008.59 KB | 32.05% | 11,875.9 ms | 1 MB/s | 247.1 ms | 62 MB/s |
+| **`zd -1` (Fast)** | **5,260.90 KB** | **33.67%** | **56.6 ms** | **269 MB/s** | **6.7 ms** | **2,269 MB/s** |
+| **`zd -2` (Default)** | **4,962.39 KB** | **31.76%** | **361.3 ms** | **42 MB/s** | **43.8 ms** | **349 MB/s** |
+| **`zd -3` (Best)** | **4,944.99 KB** | **31.65%** | **520.3 ms** | **29 MB/s** | **44.1 ms** | **346 MB/s** |
+| `zstd --patch-from -3 -T0` (C) | 6,774.96 KB | 43.36% | 56.0 ms | 272 MB/s | 41.5 ms | 367 MB/s |
+| `zstd --patch-from -19 -T0` (C) | 5,344.24 KB | 34.20% | 8,556.6 ms | 2 MB/s | 46.6 ms | 328 MB/s |
+| `xdelta3 -1` (C) | 6,351.76 KB | 40.65% | 1,238.8 ms | 12 MB/s | 188.2 ms | 81 MB/s |
+| `xdelta3 -9` (C) | 5,789.57 KB | 37.05% | 2,471.9 ms | 6 MB/s | 162.1 ms | 94 MB/s |
+| `bsdiff 4.3` / `bspatch` (C) | 5,008.07 KB | 32.05% | 11,918.3 ms | 1 MB/s | 275.2 ms | 55 MB/s |
 
 ### 2. Binary Diff & Patch Memory Footprint (Peak RSS)
 
-Measured via `/usr/bin/time -l` on a **25.86 MiB** ARM64 toolchain binary (`go tool compile` upgrade):
+Measured via `/usr/bin/time -l` on a **25.86 MiB → 26.11 MiB** ARM64 Go compiler binary (`go tool compile`) upgrade:
 
-| Tool | Diff Peak RSS | Patch Peak RSS | Notes |
-|---|---:|---:|---|
-| **`zd -1` (Fast, 8T)** | **167.8 MiB** | **89.4 MiB** | **`3.0×` lower Diff RSS** than `bsdiff`, multi-core `mmap` |
-| **`zd -2` (Default, 8T)** | **295.6 MiB** | **142.1 MiB** | **`1.7×` lower Diff RSS** & **`15–20×` faster** than `bsdiff` |
-| `bsdiff 4.3` / `bspatch` (C, 1T) | 497.3 MiB | 61.2 MiB | `O(17 × N)` suffix sort (`~2 GiB` on a 120 MiB binary) |
-| `zstd --patch-from -19 -T0` | 241.5 MiB | 58.4 MiB | Larger patch & `7–14×` slower diff than `zd -2` |
-| `xdelta3 -9` (C, 1T) | 94.8 MiB | 42.6 MiB | `11–14%` larger patch & `3–4×` slower diff than `zd -2` |
+| Tool | Patch Size | Diff Peak RSS | Patch Peak RSS | Notes |
+|---|---:|---:|---:|---|
+| **`zd -1` (Fast, 8T)** | **1,362.1 KB** | **152.6 MiB** | **69.8 MiB** | **`3.3×` lower Diff RSS** than `bsdiff`, multi-core `mmap` |
+| **`zd -2` (Default, 8T)** | **1,360.9 KB** | **217.1 MiB** | **73.0 MiB** | **Smallest patch & lower Diff RSS** than `bsdiff`, `zstd -19`, and `xdelta3 -9` |
+| **`zd -3` (Best, 8T)** | **1,361.0 KB** | **219.5 MiB** | **72.9 MiB** | Shared LPT `u32Arena` recycling + zero-heap ARM64 probe |
+| `bsdiff 4.3` / `bspatch` (C, 1T) | 1,419.8 KB | 499.8 MiB | 57.7 MiB | `O(17 × N)` suffix sort (`~2 GiB` on a 120 MiB binary) |
+| `zstd --patch-from -19 -T0` | 1,507.0 KB | 263.3 MiB | 57.5 MiB | `10.7%` larger patch & higher Diff RSS than `zd -2` |
+| `xdelta3 -9` (C, 1T) | 2,131.8 KB | 240.5 MiB | 41.2 MiB | `56.6%` larger patch & higher Diff RSS than `zd -2` |
 
 ### 3. Directory Sync & Stateless CDN Sync (vs. `rsync`)
 
@@ -235,27 +236,28 @@ Measured via `/usr/bin/time -l` on a **25.86 MiB** ARM64 toolchain binary (`go t
 
 | Sync Tool | Wire / HTTP Bytes | % of Tree | Wall Time | Eff. MB/s | Details |
 |---|---:|---:|---:|---:|---|
-| **`zd sync -1` (Fast)** | **193.16 KB** | **0.65%** | **1,615.5 ms** | **18 MB/s** | `tx=96.9KB rx=96.2KB` (`cloned=3208 patched=63`) |
-| **`zd sync -2` (Default)** | **174.75 KB** | **0.59%** | **1,663.5 ms** | **18 MB/s** | **`6.0×` fewer wire bytes** than `rsync -az` |
-| **`zd sync -3` (Best)** | **172.94 KB** | **0.58%** | **1,707.4 ms** | **17 MB/s** | `tx=82.8KB rx=90.2KB` |
-| **`zd sync` (stateless HTTP `Range`)** | **588.89 KB** | **1.97%** | **319.1 ms** | **91 MB/s** | **`1.8×` smaller & `6.1×` faster** than `rsync -az` (0 server daemon) |
-| `rsync -az` (stdio pipe, 0 SSH crypto) | 1,049.45 KB | 3.52% | 1,962.0 ms | 15 MB/s | Re-transmits relocated packages + per-file zlib |
+| **`zd sync -1` (Fast)** | **167.95 KB** | **0.56%** | **426.4 ms** | **68 MB/s** | `tx=71.6KB rx=96.3KB` (`cloned=8 patched=63 new=27`) |
+| **`zd sync -2` (Default)** | **148.98 KB** | **0.50%** | **452.5 ms** | **64 MB/s** | **`1.84×` fewer wire bytes** than `rsync -az` |
+| **`zd sync -3` (Best)** | **147.62 KB** | **0.49%** | **514.2 ms** | **57 MB/s** | `tx=57.4KB rx=90.2KB` |
+| **`zd sync` (stateless HTTP `Range`)** | **589.16 KB** | **1.97%** | **287.0 ms** | **102 MB/s** | **Zero custom server daemon** (`idx=406KB range=183KB`) |
+| `rsync -az` (stdio pipe, 0 SSH crypto) | 273.44 KB | 0.92% | 343.5 ms | 85 MB/s | Re-transmits relocated packages + per-file zlib |
 
 #### Mixed SDK Distribution Update (`1,729` files, `43.12 MB` — Updated ARM64 Binaries, Moved Binary, & Source Tree)
 
-| Sync Tool | Wire Bytes | % of Tree | Wall Time | Eff. MB/s |
+| Sync Tool | Wire / HTTP Bytes | % of Tree | Wall Time | Eff. MB/s |
 |---|---:|---:|---:|---:|
-| **`zd sync -1` (Fast)** | **10,486.58 KB** | **23.75%** | **1,350.9 ms** | **32 MB/s** |
-| **`zd sync -2` (Default)** | **9,241.43 KB** | **20.93%** | **1,884.4 ms** | **23 MB/s** |
-| **`zd sync -3` (Best)** | **9,124.05 KB** | **20.66%** | **2,595.0 ms** | **17 MB/s** |
-| `rsync -az` (stdio pipe, 0 SSH crypto) | 13,414.40 KB | 30.38% | 2,163.8 ms | 20 MB/s |
+| **`zd sync -1` (Fast)** | **10,473.49 KB** | **23.72%** | **385.5 ms** | **112 MB/s** |
+| **`zd sync -2` (Default)** | **9,362.22 KB** | **21.20%** | **792.5 ms** | **54 MB/s** |
+| **`zd sync -3` (Best)** | **9,254.62 KB** | **20.96%** | **1,411.7 ms** | **31 MB/s** |
+| **`zd sync` (stateless HTTP `Range`)** | **18,467.09 KB** | **41.82%** | **256.9 ms** | **168 MB/s** |
+| `rsync -az` (stdio pipe, 0 SSH crypto) | 12,985.74 KB | 29.41% | 1,280.3 ms | 34 MB/s |
 
 ### 4. Release Directory Delta Bundles (vs. `tar + xdelta3`, `tar + zstd`)
 
-| Workload | `zd dir-diff -1` | `zd dir-diff -2` | `tar + xdelta3 -9` | `tar + zstd --patch-from -19` |
-|---|---:|---:|---:|---:|
-| **Go `src` Refactor** (`29.14 MB`, 3,287 files) | **4.77 KB** (`0.34s`) | **4.02 KB** (`0.34s`) | 40.35 KB (`1.96s`) | 52.93 KB (`13.23s`) |
-| **Mixed SDK Release** (`43.12 MB`, 1,729 files) | **7,321 KB** (`0.71s`) | **6,945 KB** (`1.68s`) | 7,787 KB (`4.05s`) | 7,255 KB (`25.86s`) |
+| Workload | `zd dir-diff -1` | `zd dir-diff -2` | `zd dir-diff -3` | `tar + xdelta3 -9` | `tar + zstd --patch-from -19` |
+|---|---:|---:|---:|---:|---:|
+| **Go `src` Refactor** (`29.14 MB`, 3,287 files) | **4.92 KB** (`0.31s`) | **4.14 KB** (`0.33s`) | **4.08 KB** (`0.32s`) | 11.34 KB (`2.02s`) | 20.04 KB (`11.77s`) |
+| **Mixed SDK Release** (`43.12 MB`, 1,729 files) | **7,120 KB** (`0.49s`) | **6,717 KB** (`1.02s`) | **6,695 KB** (`1.48s`) | 7,770 KB (`4.06s`) | 7,233 KB (`24.56s`) |
 
 ---
 

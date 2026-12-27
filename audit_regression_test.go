@@ -2,12 +2,15 @@ package zd
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -319,6 +322,289 @@ func TestAudit7And8PathValidatorSymlinkAndReadOnlyDirs(t *testing.T) {
 		t.Fatalf("expected link.txt to become regular file, got %v", lst.Mode())
 	}
 	assertTreesEqual(t, srcDir, dstDir)
+}
+
+func TestCarbonReviewRegressions(t *testing.T) {
+	// C1: Patch(old[:0], old, patch) & Diff(old[:0], old, new) slice-aliasing safety under -race (multi-window, non-EXE).
+	oldMulti := bytes.Repeat([]byte("0123456789abcdef_non_exe_window_payload\n"), 70000) // ~2.8 MiB (> 1 MiB fast window -> 3 windows)
+	newMulti := append([]byte("LEADING_INSERT_SHIFTING_OFFSETS\n"), oldMulti...)
+	copy(newMulti[1500000:], []byte("MID_WINDOW_MUTATION_XYZ"))
+
+	patchMulti, err := Diff(nil, oldMulti, newMulti, WithLevel(LevelFast), WithWorkers(4))
+	if err != nil {
+		t.Fatalf("Diff multi-window: %v", err)
+	}
+	oldCopy := bytes.Clone(oldMulti)
+	gotAlias, err := Patch(oldCopy[:0], oldCopy, patchMulti, WithWorkers(4))
+	if err != nil || !bytes.Equal(gotAlias, newMulti) {
+		t.Fatalf("C1 Patch(old[:0], old, patch) failed: err=%v equal=%v", err, bytes.Equal(gotAlias, newMulti))
+	}
+	if !bytes.Equal(oldCopy, oldMulti) {
+		t.Fatalf("C1 Patch mutated caller's old buffer in-place")
+	}
+	// Short tail-alignment regression discovered by FuzzDiffPatch ("hello world" -> "00000 wor").
+	pTail, err := Diff(nil, []byte("hello world"), []byte("00000 wor"), WithLevel(LevelDefault))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotTail, err := Patch(nil, []byte("hello world"), pTail)
+	if err != nil || string(gotTail) != "00000 wor" {
+		t.Fatalf("short tail alignment round-trip failed: got %q err=%v", string(gotTail), err)
+	}
+	// Empty identical Patch(nil, nil, patch) returns non-nil []byte{} matching pFlagEmptyNew.
+	pEmptyIdent, err := Diff(nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotEmptyIdent, err := Patch(nil, nil, pEmptyIdent)
+	if err != nil || gotEmptyIdent == nil || len(gotEmptyIdent) != 0 {
+		t.Fatalf("expected non-nil empty slice on identical empty patch, got nil=%v len=%d err=%v", gotEmptyIdent == nil, len(gotEmptyIdent), err)
+	}
+
+	// C2: PatchDir base-tree digest, unchanged file CRC, cloned file CRC, and ModTime preservation.
+	tmp := t.TempDir()
+	v1 := filepath.Join(tmp, "c2_v1")
+	v2 := filepath.Join(tmp, "c2_v2")
+	for _, d := range []string{v1, v2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unchangedContent := []byte("unchanged file content verified by CRC-32C")
+	clonedContent := []byte("cloned content moved to new path in v2!!")
+	if err := os.WriteFile(filepath.Join(v1, "same.txt"), unchangedContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v1, "orig.txt"), clonedContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v2, "same.txt"), unchangedContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v2, "moved.txt"), clonedContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tNew := time.Unix(1700000500, 0).UTC()
+	if err := os.Chtimes(filepath.Join(v2, "same.txt"), tNew, tNew); err != nil {
+		t.Fatal(err)
+	}
+
+	bundle, err := DiffDir(v1, v2)
+	if err != nil {
+		t.Fatalf("C2 DiffDir: %v", err)
+	}
+	outClean := filepath.Join(tmp, "c2_out_clean")
+	if err := PatchDir(v1, outClean, bundle); err != nil {
+		t.Fatalf("C2 PatchDir clean: %v", err)
+	}
+	stSame, err := os.Stat(filepath.Join(outClean, "same.txt"))
+	if err != nil || stSame.ModTime().UTC().Unix() != tNew.Unix() {
+		t.Fatalf("C2 ModTime update dropped: got %v, want %v", stSame.ModTime().UTC().Unix(), tNew.Unix())
+	}
+
+	// Mutate same-sized byte in v1/orig.txt (cloned donor) -> must fail with ErrBaseMismatch!
+	v1CorruptClone := filepath.Join(tmp, "c2_v1_bad_clone")
+	_ = os.MkdirAll(v1CorruptClone, 0o755)
+	_ = os.WriteFile(filepath.Join(v1CorruptClone, "same.txt"), unchangedContent, 0o644)
+	badClone := bytes.Clone(clonedContent)
+	badClone[0] ^= 0xFF
+	_ = os.WriteFile(filepath.Join(v1CorruptClone, "orig.txt"), badClone, 0o644)
+	if err := PatchDir(v1CorruptClone, filepath.Join(tmp, "c2_out_bad1"), bundle); !errors.Is(err, ErrBaseMismatch) {
+		t.Fatalf("C2 expected ErrBaseMismatch on corrupted clone base file, got %v", err)
+	}
+
+	// Re-bundle with matching ModTime so same.txt uses dEntrySameIdx, then corrupt same.txt in-place!
+	_ = os.Chtimes(filepath.Join(v1, "same.txt"), tNew, tNew)
+	bundleSameIdx, err := DiffDir(v1, v2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1InPlaceBad := filepath.Join(tmp, "c2_v1_inplace_bad")
+	_ = os.MkdirAll(v1InPlaceBad, 0o755)
+	badSame := bytes.Clone(unchangedContent)
+	badSame[5] ^= 0xFF
+	_ = os.WriteFile(filepath.Join(v1InPlaceBad, "same.txt"), badSame, 0o644)
+	_ = os.Chtimes(filepath.Join(v1InPlaceBad, "same.txt"), tNew, tNew)
+	_ = os.WriteFile(filepath.Join(v1InPlaceBad, "orig.txt"), clonedContent, 0o644)
+	if err := PatchDir(v1InPlaceBad, v1InPlaceBad, bundleSameIdx); !errors.Is(err, ErrBaseMismatch) {
+		t.Fatalf("C2 expected ErrBaseMismatch on in-place corrupted dEntrySameIdx file, got %v", err)
+	}
+
+	// H1: SyncHTTPFile must create a 0-byte remote file when localPath does not exist, and replace a local symlink!
+	emptyIdx, err := BuildHTTPFileIndex(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, HTTPFileIdxExt) {
+			_, _ = w.Write(emptyIdx)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer emptySrv.Close()
+
+	missingZeroPath := filepath.Join(tmp, "new_zero.bin")
+	stZero, err := SyncHTTPFile(emptySrv.URL+"/zero.bin", missingZeroPath)
+	if err != nil {
+		t.Fatalf("H1 0-byte SyncHTTPFile failed: %v", err)
+	}
+	zInfo, err := os.Lstat(missingZeroPath)
+	if err != nil || !zInfo.Mode().IsRegular() || zInfo.Size() != 0 || stZero.FilesDownloaded != 1 {
+		t.Fatalf("H1 expected 0-byte regular file created on disk, err=%v stats=%+v", err, stZero)
+	}
+
+	// H3 & M5: joinBaseURLPath with %20 + 200 OK fallback racing slow 206 workers must succeed cleanly!
+	uJoined, err := joinBaseURLPath("https://cdn.example.com/my%20bucket/", "dir a/file b.bin")
+	if err != nil || uJoined != "https://cdn.example.com/my%20bucket/dir%20a/file%20b.bin" {
+		t.Fatalf("M5 joinBaseURLPath failed: got %q err=%v", uJoined, err)
+	}
+
+	raceBase := make([]byte, 128<<10)
+	for i := range raceBase {
+		raceBase[i] = byte((i*131 + (i>>5)*17) ^ (i >> 9))
+	}
+	raceNew := bytes.Clone(raceBase)
+	for _, off := range []int{2000, 36000, 72000, 110000} {
+		copy(raceNew[off:], []byte("CHANGED_SEGMENT!"))
+	}
+	raceIdx, err := BuildHTTPFileIndex(raceNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reqSeq atomic.Int32
+	raceSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, HTTPFileIdxExt) {
+			_, _ = w.Write(raceIdx)
+			return
+		}
+		n := reqSeq.Add(1)
+		if n == 1 {
+			// Slow partial 206 stream with valid Content-Range that blocks until worker 2 claims 200 OK and cancels rangeCtx!
+			cr := strings.Replace(r.Header.Get("Range"), "bytes=", "bytes ", 1) + "/*"
+			w.Header().Set("Content-Range", cr)
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(raceNew[:10])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raceNew)
+	}))
+	defer raceSrv.Close()
+
+	raceLocal := filepath.Join(tmp, "race_http.bin")
+	_ = os.WriteFile(raceLocal, raceBase, 0o644)
+	if _, err := SyncHTTPFile(raceSrv.URL+"/race.bin", raceLocal, WithWorkers(4)); err != nil {
+		t.Fatalf("H3 200-OK vs slow-206 fallback race failed: %v", err)
+	}
+	gotRace, _ := os.ReadFile(raceLocal)
+	if !bytes.Equal(gotRace, raceNew) {
+		t.Fatalf("H3 content mismatch")
+	}
+
+	// H2: WithContext cancellation honored at entry of Patch, Diff, BuildHTTPFileIndex, and SyncWire.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Diff(nil, oldMulti[:64], newMulti[:64], WithContext(ctx)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Diff cancelled ctx: got %v", err)
+	}
+	if _, err := Patch(nil, oldMulti, patchMulti, WithContext(ctx)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Patch cancelled ctx: got %v", err)
+	}
+	if _, err := BuildHTTPFileIndex(oldMulti[:64], WithContext(ctx)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("BuildHTTPFileIndex cancelled ctx: got %v", err)
+	}
+	if _, err := SyncWire(v2, outClean, WithContext(ctx)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SyncWire cancelled ctx: got %v", err)
+	}
+
+	// M1 & L5: Control/colon path rejection, case-collision guard on case-insensitive roots, and @host SSH guard.
+	for _, badRel := range []string{"bad\nname", "bad\x1besc", "win:ads", "C:rel"} {
+		if validateRelPath(badRel) {
+			t.Fatalf("M1 expected validateRelPath(%q) == false", badRel)
+		}
+	}
+	for _, badSSH := range []string{"user@:/srv", "@host:/srv", "user@-oProxy:/srv", "a@b@c:/srv"} {
+		if ep, err := ParseEndpoint(badSSH); err == nil && ep.Kind == EndpointSSH {
+			t.Fatalf("L5 expected SSH rejection for %q, got %+v", badSSH, ep)
+		}
+	}
+
+	pv := newPathOrderValidator(4)
+	if !pv.Add("App.txt", false) || !pv.Add("app.txt", false) {
+		t.Fatalf("expected case-distinct sorted paths to parse in validator")
+	}
+	if !pv.hasCaseCollision {
+		t.Fatalf("M1 expected hasCaseCollision == true for App.txt vs app.txt")
+	}
+	ciRoot, err := os.OpenRoot(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isCI, err := isRootCaseInsensitive(ciRoot)
+	if err != nil {
+		_ = ciRoot.Close()
+		t.Fatal(err)
+	}
+	chkErr := pv.CheckRoot(ciRoot)
+	_ = ciRoot.Close()
+	if isCI && !errors.Is(chkErr, ErrCorrupt) {
+		t.Fatalf("M1 expected ErrCorrupt on case-insensitive filesystem, got %v", chkErr)
+	}
+
+	// M2: Direct RunReceiver + RunSender populates sender WireStats.RxBytes / TxBytes / TotalWireBytes.
+	p1R, p1W := io.Pipe()
+	p2R, p2W := io.Pipe()
+	directDst := filepath.Join(tmp, "m2_dst")
+	var directStats WireStats
+	recvDone := make(chan error, 1)
+	go func() {
+		err := RunReceiver(directDst, p2R, p1W)
+		_ = p1W.Close()
+		recvDone <- err
+	}()
+	if err := RunSender(v2, p1R, p2W, &directStats); err != nil {
+		t.Fatalf("M2 RunSender: %v", err)
+	}
+	_ = p2W.Close()
+	if err := <-recvDone; err != nil {
+		t.Fatalf("M2 RunReceiver: %v", err)
+	}
+	if directStats.RxBytes <= 0 || directStats.TxBytes <= 0 || directStats.TotalWireBytes != directStats.RxBytes+directStats.TxBytes {
+		t.Fatalf("M2 expected non-zero RxBytes/TxBytes in standalone RunSender, got %+v", directStats)
+	}
+
+	// C3: CLI trailing flags (`zd http-index <dir> -q`) must NOT create a file named "-q"!
+	zdBin := filepath.Join(tmp, "zd_cli_test")
+	if runtime.GOOS == "windows" {
+		zdBin += ".exe"
+	}
+	bCmd := exec.Command("go", "build", "-o", zdBin, "./cmd/zd")
+	bCmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := bCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build cmd/zd: %v\n%s", err, string(out))
+	}
+	c3Work := filepath.Join(tmp, "c3_work")
+	_ = os.MkdirAll(c3Work, 0o755)
+	idxCmd := exec.Command(zdBin, "http-index", v2, "-q")
+	idxCmd.Dir = c3Work
+	if out, err := idxCmd.CombinedOutput(); err != nil {
+		t.Fatalf("C3 zd http-index <dir> -q failed: %v\n%s", err, string(out))
+	}
+	if _, err := os.Stat(filepath.Join(c3Work, "-q")); err == nil {
+		t.Fatalf("C3 zd http-index <dir> -q created a literal '-q' file!")
+	}
+	if _, err := os.Stat(filepath.Join(v2, HTTPManifestName)); err != nil {
+		t.Fatalf("C3 expected %s to be written: %v", HTTPManifestName, err)
+	}
+	_ = os.Remove(filepath.Join(v2, HTTPManifestName))
 }
 
 func FuzzPatchMalformed(f *testing.F) {

@@ -1,6 +1,25 @@
 # `zd` Wire & File Format Specification
 
-All `zd` formats use unsigned LEB128 (`uvarint`), ZigZag-encoded signed LEB128 (`zvarint`), little-endian fixed-width integers, Castagnoli **CRC-32C** (`0x82F63B78` polynomial), and SHA-256 digests. Compressed sub-streams share a uniform framing envelope (`nChunks` followed by `{rawLen, subCodecFlags, compLen, [lzpLen], payload}`) supporting `stored (0)`, `quick` table-Huffman LZ77 `(1)`, context-mixed 4-state rANS `lz` `(2)`, and SA-IS `BWT + runs` `(3)` with optional branch/delta/LZP pre-filters.
+All `zd` formats use unsigned LEB128 (`uvarint`), ZigZag-encoded signed LEB128 (`zvarint`), little-endian fixed-width integers, Castagnoli **CRC-32C** (`0x82F63B78` polynomial), and SHA-256 digests (`SHA-256-128` = leading 16 bytes of SHA-256).
+
+## Compressed Sub-Stream Envelope
+
+Every compressed sub-stream begins with `NumChunks: uvarint` (`0` for an empty 0-byte stream), followed by `NumChunks` independent sub-chunk records (`<= 1 MiB` raw bytes per sub-chunk by default):
+
+- **`stored` (`flags == 0x00`):**
+  `{RawLen uvarint, Flags uint8 = 0x00, RawBytes[RawLen]}` (no `CompLen` field).
+- **Compressed (`codec = flags & 0x07` in `{1: quick, 2: lz, 3: BWT+runs}`, bit `0x80` reserved `0`):**
+  ```text
+  RawLen:  uvarint (1 .. 16 MiB)
+  Flags:   uint8   (bits 0..2 = codec; bit 3 = subFlagExe; bit 4 = subFlagDelta;
+                    bit 5 = subFlagWordDict; bit 6 = subFlagLZP)
+  PayLen:  uvarint (byte length of Payload below)
+  [if subFlagExe]:      nSpans uvarint + nSpans * {Arch uint8, Offset uvarint, Size uvarint}
+  [if subFlagDelta]:    DeltaStride uint8
+  [if subFlagWordDict]: DictLen uvarint + DictBytes[DictLen] + MidLen uvarint
+  [if subFlagLZP]:      LZPLen uvarint (valid only when codec == 3)
+  Payload: byte[PayLen] (for codec == 3, leading 20 B BWT header + runs-encoded stream)
+  ```
 
 ---
 
@@ -12,25 +31,28 @@ Magic: `"ZDP1\x00\x01"` (6 bytes).
 +-------------------------------------------------------------------+
 | Magic: "ZDP1\x00\x01" (6 B)                                       |
 | Flags: uint8                                                      |
-|   bit 0 (0x01): pFlagIdentical (target == base)                   |
-|   bit 1 (0x02): pFlagEmptyNew  (target length == 0)               |
+|   bit 0 (0x01): pFlagIdentical (target == base; header-only)      |
+|   bit 1 (0x02): pFlagEmptyNew  (target length == 0; header-only)  |
 |   bit 2 (0x04): pFlagOldExe    (base pre-filtered via exe spans)  |
 |   bit 3 (0x08): pFlagNewExe    (target pre-filtered via exe spans)|
-|   bit 4 (0x10): pFlagDenseDiff (dense residual stream at -3)      |
+|   bits 4..7:    reserved (must be 0)                              |
 | OldLen: uvarint  | NewLen: uvarint                                |
 | OldCRC32C: uint32 LE | NewCRC32C: uint32 LE                       |
+| --- End of patch if pFlagIdentical or pFlagEmptyNew is set ---    |
 | [if pFlagOldExe]: nOldSpans uvarint + {Arch u8, Off uvar, Sz uvar}|
 | [if pFlagNewExe]: nNewSpans uvarint + {Arch u8, Off uvar, Sz uvar}|
 | NumWindows: uvarint | WindowSize: uvarint                         |
-| RawLengths[5]: uvarint (ctrl, gaps, lens, vals, extra)            |
-| CompLengths[5]: uvarint                                           |
+| WindowRawLengths[NumWindows][5]: uvarint                          |
+|   per window: {ctrlLen, gapsLen, lensLen, valsLen, extraLen}      |
+| CompLengths[5]: uvarint (compCtrl, compGaps, compLens,            |
+|                          compVals, compExtra)                     |
 | Payloads[5]: compressed sub-streams                               |
 +-------------------------------------------------------------------+
 ```
 
-For each target window (`1 MiB` at `-1`, `2 MiB` at `-2`/`-3`), `ctrl` emits `{addLen uvarint, copyLen uvarint, seekDelta zvarint}` records:
-- **Sparse mode (default):** `addLen` copies `old[oldCur : oldCur+addLen]` into `out` and adds non-zero residual runs `{gap uvarint, runLen uvarint, vals[runLen]}` modulo 256; `copyLen` appends unmatched literal bytes from `extra`; `oldCur += addLen + seekDelta`.
-- **Dense mode (`pFlagDenseDiff`):** `gaps` holds raw bytewise `(new[i] - old[i]) & 0xFF` residuals (`lens` and `vals` are empty).
+For each target window (`1 MiB` at `-1`, `2 MiB` at `-2`/`-3`), `oldCur` and `newCur` start at `0`, and `ctrl` emits 4-tuple `{addLen uvarint, extraLen uvarint, numRes uvarint, seekDelta zvarint}` records:
+1. If `addLen > 0`: `oldPos = oldCur + seekDelta`; copies `oldFilt[oldPos : oldPos+addLen]` into `window[newCur : newCur+addLen]`, then applies `numRes` sparse non-zero residual runs `{zeroGap uvarint, runLen uvarint, vals[runLen]}` from `(gaps, lens, vals)` modulo 256 (`dst[resCur+k] += vals[vp+k]`), and sets `oldCur = oldPos + addLen`, `newCur += addLen`. (If `addLen == 0`, both `numRes` and `seekDelta` must be `0`.)
+2. If `extraLen > 0`: copies `extra[ep : ep+extraLen]` into `window[newCur : newCur+extraLen]` and advances `newCur += extraLen`.
 
 After all windows reconstruct in parallel, `[if pFlagNewExe]` applies `exe.FilterInverse` in-place and verifies `NewCRC32C`.
 
@@ -44,40 +66,43 @@ Magic: `"ZDD1\x00\x01"` (6 bytes).
 +-------------------------------------------------------------------+
 | Magic: "ZDD1\x00\x01" (6 B)                                       |
 | 6x {RawLen uvarint, CompLen uvarint} stream descriptors:          |
-|   0: meta   (prefix-compressed sorted paths, modes, mtimes, ops)  |
-|   1: ctrl   (per-delta-entry baseIdx, exe flags, add/copy/seek)   |
-|   2: gaps   (solid tree-wide sparse residual zero-gap lengths)    |
-|   3: lens   (solid tree-wide sparse residual non-zero run lengths)|
-|   4: vals   (solid tree-wide sparse residual non-zero byte deltas)|
-|   5: textEx (solid UTF-8/source unmatched literal stream)         |
-|   +1: binEx {RawLen uvarint, CompLen uvarint} (binary literals)   |
-| Compressed stream payloads [meta, ctrl, gaps, lens, vals,         |
+|   0: meta      (base-tree digest + sorted target entry table)     |
+|   1: ctrl      (concatenated per-delta-file control 4-tuples)     |
+|   2: resMeta   (per-delta-file {gapsLen uvarint, gaps, lens})     |
+|   3: resVals   (solid tree-wide sparse residual non-zero deltas)  |
+|   4: textEx    (solid UTF-8/source literals + new text files)     |
+|   5: binEx     (solid binary/EXE literals + new binary files)     |
+| Compressed stream payloads [meta, ctrl, resMeta, resVals,         |
 |                             textEx, binEx]                        |
 +-------------------------------------------------------------------+
 ```
 
-Entry opcodes in `meta`:
-- `0 (dEntryDir)`: directory (`mode`, ZigZag `mtime` delta)
-- `1 (dEntryEmpty)`: 0-byte regular file
-- `2 (dEntrySameIdx)`: byte-identical to sorted base entry `baseIdx` (`0` payload bytes)
-- `3 (dEntryClone)`: moved/copied/renamed duplicate of arbitrary base entry `baseIdx` (`0` payload bytes)
-- `4 (dEntryDelta)`: binary/text patch against auto-paired base entry `baseIdx` + target `CRC-32C`
-- `5 (dEntryNewT)` / `6 (dEntryNewB)`: brand-new file routed to solid `textEx` or `binEx` + `CRC-32C`
+`meta` begins with `{NumOldEntries uvarint, BaseTreeSHA256_128[16], RefBaseContentSHA256_128[16], NumNewEntries uvarint}`, where `BaseTreeSHA256_128` hashes `{uint32 LE len(Path), uint32 LE Mode, uint64 LE Size, Path}` across all sorted base entries and `RefBaseContentSHA256_128` hashes `{uint32 LE OldIdx, uint32 LE OldCRC32C}` across all referenced non-empty base files (`ErrBaseMismatch` on mismatch), followed by `NumNewEntries` strictly sorted target records:
+- `2 (dEntrySameIdx)`: `{Kind=2, BaseIdxDelta zvarint}` — unchanged entry (`Path`, `Mode`, `ModTime`, `Size`, and content `CRC-32C` match sorted base entry `baseIdx`; `0` literal bytes).
+- All other opcodes carry `{Kind uint8, PathLen uvarint, Path[PathLen], Mode uvarint, ModTimeUnix zvarint}` followed by:
+  - `0 (dEntryDir)`: directory (no additional fields).
+  - `1 (dEntryEmpty)`: 0-byte regular file (no additional fields).
+  - `3 (dEntryClone)`: `{BaseIdx uvarint}` — moved/copied/renamed duplicate of base entry `BaseIdx` (`0` literal bytes; verified via `RefBaseContentSHA256_128`).
+  - `4 (dEntryDelta)`: `{TargetSize uvarint, TargetCRC32C uint32 LE, BaseIdx uvarint, BaseCRC32C uint32 LE, DeltaFlags uint8, [OldSpans], [NewSpans], CtrlLen uvarint, ResMetaLen uvarint, ResValsLen uvarint, ExtraLen uvarint}`.
+  - `5 (dEntryNewT)` / `6 (dEntryNewB)`: `{TargetSize uvarint, TargetCRC32C uint32 LE}` — brand-new file stored solidly in `textEx` or `binEx`.
 
 ---
 
 ## 3. Blind 2-Party Wire Sync Protocol (`ZDS1`)
 
-Magic: `"ZDS1\x00\x01"` (6 bytes). Framed packets carry `{RawLen uint32 LE, CompLen uint32 LE, Payload[CompLen]}`:
+Magic: `"ZDS1\x00\x01"` (6 bytes). Framed packets carry `{RawLen uint32 LE, CompLen uint32 LE, CompressedSubStream[CompLen]}` across **6 frames in 2 round trips**:
 
-1. **Frame 1 (Receiver → Sender — Tree Manifest):** Sorted relative paths, modes, sizes, `CRC-32C`, and `SHA-256-128` (`16 B`) digests of the destination tree.
-2. **Frame 2 (Sender → Receiver — Selective Signature Request):** Indices of receiver files selected as FastCDC delta bases (unchanged files and cross-tree moves/renames/swaps require **zero** block signatures).
-3. **Frame 3 (Receiver → Sender — Adaptive FastCDC Signatures):** Normalized Gear-hash FastCDC (`1..8 KiB` target chunk size scaled by file size) `{chunkLen uvarint, sha256_128[16]}` lists only for requested base files.
-4. **Frame 4 (Sender → Receiver — Solid Delta & Instruction Plan):** Operations (`wOpDir`, `wOpEmpty`, `wOpUnchanged`, `wOpClone`, `wOpRecipe` mixing local FastCDC chunk references `{fileIdx, off, len}` with solid `textLit` / `binLit` spans) verified per file via `CRC-32C`.
+1. **Frame 1 (Receiver → Sender — Destination Tree Manifest):** `{Magic "ZDS1\x00\x01", NumOld uvarint}` followed by sorted entries `{PathLen uvarint, Path, Mode uvarint, ModTimeUnix zvarint, [if file: Size uvarint, SHA256_128[16]]}`.
+2. **Frame 2 (Sender → Receiver — Selective Signature Request):** `{NumReq uvarint, OldFileIdx[NumReq] uvarint}` requesting block signatures *only* for modified candidate base files (`>= 256 B`; unchanged files and cross-tree moves/renames/swaps require **zero** block signatures).
+3. **Frame 3 (Receiver → Sender — Adaptive FastCDC Signatures):** `{NumReq uvarint}` lists of `{NumSpans uvarint, Spans[{ChunkLen uvarint, SHA256_128[16]}]}` using normalized Gear-hash FastCDC (`1..8 KiB` target chunk size scaled by file size), implicitly assigning sequential `0`-based global `ChunkID`s.
+4. **Frames 4, 5, 6 (Sender → Receiver — Recipe + Solid Text & Binary Literal Lanes):**
+   - **Frame 4 (`recipeBuf`):** `{NumTargets uvarint}` sorted target instructions (`wOpDir (0)`, `wOpEmpty (1)`, `wOpUnchanged (2)`, `wOpClone (3)` `{Size, CRC32C, OldIdx}`, and `wOpRecipe (4)` `{Size, CRC32C, NumPieces, Pieces}` mixing `{tag=0, GlobalChunkID uvarint}` local donor chunk references with `{tag=1, TextLitLen uvarint}` and `{tag=2, BinLitLen uvarint}` spans).
+   - **Frame 5 (`textLits`):** Solid BWT/rANS-compressed UTF-8/text literal stream.
+   - **Frame 6 (`binLits`):** Solid EXE-filtered rANS/LZ-compressed binary literal stream.
 
 ---
 
 ## 4. Stateless HTTP `Range` Indexes (`ZDHI` & `ZDHD`)
 
-- **Single-File Sidecar (`.zdi`, Magic `"ZDHI\x00\x02"`):** `{Magic, RawIndexLen uvarint, CompressedIndex}` where `RawIndex` encodes `{Magic, FileSize uvarint, CRC32C uint32 LE, FullSHA256[32], CDCBits uint8, NumChunks uvarint, Chunks[{Len uvarint, SHA256_128[16]}]}`.
-- **Directory Manifest (`.zdmanifest`, Magic `"ZDHD\x00\x02"`):** `{Magic, RawManifestLen uvarint, CompressedManifest}` indexing the sorted directory tree and per-file FastCDC chunk lists so clients reuse unchanged/moved local files and coalesce missing chunks (`gap <= 2 KiB`) into bounded HTTP `Range` (`206 Partial Content`) requests against any static CDN or object store.
+- **Single-File Sidecar (`.zdi`, Magic `"ZDHI\x00\x02"`):** `{Magic, RawIndexLen uvarint, CompressedSubStream}` where the uncompressed payload encodes `{Magic, FileSize uvarint, CRC32C uint32 LE, FullSHA256[32], CDCBits uint8, NumChunks uvarint, Chunks[{Len uvarint, SHA256_128[16]}]}`.
+- **Directory Manifest (`.zdmanifest`, Magic `"ZDHD\x00\x02"`):** `{Magic, RawManifestLen uvarint, CompressedSubStream}` where the uncompressed payload encodes `{Magic, NumEntries uvarint}` sorted tree entries `{PathLen, Path, Mode, ModTimeUnix, [if file: Size, CRC32C uint32 LE, SHA256_128[16], [if Size > 0: CDCBits uint8, NumChunks uvarint, Chunks[{Len uvarint, SHA256_128[16]}]]]}`, enabling clients to reuse unchanged/relocated local chunks and coalesce missing byte intervals (`gap <= 2 KiB`) into bounded HTTP `Range` (`206 Partial Content`) requests against any static CDN or object store.

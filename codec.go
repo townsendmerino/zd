@@ -10,7 +10,9 @@ import (
 	"errors"
 	"hash/crc32"
 	"math"
+	"math/bits"
 	"net/http"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -26,9 +28,12 @@ import (
 )
 
 const (
-	LevelFast    = 1
+	// LevelFast (-1) selects fast table-Huffman LZ77 compression and 1 MiB delta windows.
+	LevelFast = 1
+	// LevelDefault (-2) selects balanced multi-context rANS LZ / SA-IS BWT compression and 2 MiB delta windows.
 	LevelDefault = 2
-	LevelBest    = 3
+	// LevelBest (-3) selects maximum-density optimal-parse rANS LZ / SA-IS BWT compression and 2 MiB delta windows.
+	LevelBest = 3
 
 	defaultMaxMemory = 2 << 30
 	maxAllowedMemory = int64(uint(math.MaxInt) >> 2) // Safe on both 32-bit (<=512 MiB) and 64-bit, and maxMemory*2 never overflows
@@ -36,9 +41,13 @@ const (
 )
 
 var (
-	ErrCorrupt       = errors.New("zd: corrupt or malformed patch/sync stream")
-	ErrChecksum      = errors.New("zd: CRC-32C checksum mismatch")
-	ErrBaseMismatch  = errors.New("zd: base file size or CRC-32C does not match patch")
+	// ErrCorrupt indicates a malformed, truncated, or structurally invalid patch, index, or sync stream.
+	ErrCorrupt = errors.New("zd: corrupt or malformed patch/sync stream")
+	// ErrChecksum indicates a reconstructed target buffer failed CRC-32C or SHA-256 verification.
+	ErrChecksum = errors.New("zd: CRC-32C checksum mismatch")
+	// ErrBaseMismatch indicates the base file or base directory does not match the patch's expected size, structure, or CRC-32C.
+	ErrBaseMismatch = errors.New("zd: base file size or CRC-32C does not match patch")
+	// ErrLimitExceeded indicates an input, output, or stream metadata table exceeds the configured WithMaxMemory budget.
 	ErrLimitExceeded = errors.New("zd: size or memory limit exceeded")
 )
 
@@ -86,18 +95,26 @@ func (e *firstErr) Err() error {
 }
 
 // pathOrderValidator enforces strictly increasing lexicographical paths and rejects
-// file/directory ancestor collisions in untrusted manifests before any disk writes occur.
+// file/directory ancestor collisions (including case-folded collisions on case-insensitive
+// destination roots) in untrusted manifests before any disk writes occur.
 type pathOrderValidator struct {
-	prev     string
-	hasPrev  bool
-	nonDirs  map[string]struct{}
-	allPaths map[string]struct{}
+	prev             string
+	hasPrev          bool
+	hasCaseCollision bool
+	nonDirs          map[string]struct{}
+	allPaths         map[string]struct{}
+	lowerNonDirs     map[string]struct{}
+	lowerAll         map[string]struct{}
+	canonDir         map[string]string
 }
 
 func newPathOrderValidator(capHint int) pathOrderValidator {
 	return pathOrderValidator{
-		nonDirs:  make(map[string]struct{}, capHint),
-		allPaths: make(map[string]struct{}, capHint),
+		nonDirs:      make(map[string]struct{}, capHint),
+		allPaths:     make(map[string]struct{}, capHint),
+		lowerNonDirs: make(map[string]struct{}, capHint),
+		lowerAll:     make(map[string]struct{}, capHint),
+		canonDir:     make(map[string]string, capHint/2+4),
 	}
 }
 
@@ -121,6 +138,16 @@ func (v *pathOrderValidator) Add(relPath string, isDir bool) bool {
 		if _, isFile := v.nonDirs[prefix]; isFile {
 			return false
 		}
+		if !v.hasCaseCollision {
+			lowPref := strings.ToLower(prefix)
+			if _, isLowFile := v.lowerNonDirs[lowPref]; isLowFile {
+				v.hasCaseCollision = true
+			} else if prevExact, ok := v.canonDir[lowPref]; ok && prevExact != prefix {
+				v.hasCaseCollision = true
+			} else {
+				v.canonDir[lowPref] = prefix
+			}
+		}
 		idx += slash + 1
 	}
 	if isDir {
@@ -131,7 +158,41 @@ func (v *pathOrderValidator) Add(relPath string, isDir bool) bool {
 		v.nonDirs[relPath] = struct{}{}
 	}
 	v.allPaths[relPath] = struct{}{}
+
+	if !v.hasCaseCollision {
+		lowRel := strings.ToLower(relPath)
+		if _, exists := v.lowerAll[lowRel]; exists {
+			v.hasCaseCollision = true
+		} else if isDir {
+			if prevExact, ok := v.canonDir[lowRel]; ok && prevExact != relPath {
+				v.hasCaseCollision = true
+			} else {
+				v.canonDir[lowRel] = relPath
+			}
+		} else {
+			if _, wasDir := v.canonDir[lowRel]; wasDir {
+				v.hasCaseCollision = true
+			}
+			v.lowerNonDirs[lowRel] = struct{}{}
+		}
+		v.lowerAll[lowRel] = struct{}{}
+	}
 	return true
+}
+
+// CheckRoot rejects case-colliding manifests when extracting onto a case-insensitive filesystem.
+func (v *pathOrderValidator) CheckRoot(root *os.Root) error {
+	if !v.hasCaseCollision {
+		return nil
+	}
+	isCI, err := isRootCaseInsensitive(root)
+	if err != nil {
+		return err
+	}
+	if isCI {
+		return ErrCorrupt
+	}
+	return nil
 }
 
 type config struct {
@@ -193,24 +254,41 @@ func (c *config) ctxErr() error {
 // Option configures Diff, Patch, DiffDir, PatchDir, and Sync operations.
 type Option func(*config)
 
-func WithLevel(level int) Option             { return func(c *config) { c.level = level } }
-func WithWorkers(n int) Option               { return func(c *config) { c.workers = n } }
-func WithMaxMemory(bytes int64) Option       { return func(c *config) { c.maxMemory = bytes } }
-func WithDelete(enable bool) Option          { return func(c *config) { c.deleteDst = enable } }
-func WithRemoteShell(rsh string) Option      { return func(c *config) { c.remoteShell = rsh } }
+// WithLevel sets the compression and delta search level (LevelFast, LevelDefault, or LevelBest).
+func WithLevel(level int) Option { return func(c *config) { c.level = level } }
+
+// WithWorkers sets the maximum number of concurrent worker goroutines (defaults to runtime.NumCPU()).
+func WithWorkers(n int) Option { return func(c *config) { c.workers = n } }
+
+// WithMaxMemory bounds the maximum single-buffer / tree payload budget in bytes (defaults to 2 GiB on 64-bit).
+func WithMaxMemory(bytes int64) Option { return func(c *config) { c.maxMemory = bytes } }
+
+// WithDelete removes extraneous destination files and directories during PatchDir, RunReceiver, SyncWire, SyncSSH, and SyncHTTPDir.
+func WithDelete(enable bool) Option { return func(c *config) { c.deleteDst = enable } }
+
+// WithRemoteShell specifies the remote shell command (e.g. "ssh -p 2222") used by SyncSSH.
+func WithRemoteShell(rsh string) Option { return func(c *config) { c.remoteShell = rsh } }
+
+// WithRemoteBinary specifies the zd executable path invoked on the remote host by SyncSSH.
 func WithRemoteBinary(binPath string) Option { return func(c *config) { c.remoteBin = binPath } }
-func WithHTTPClient(hc *http.Client) Option  { return func(c *config) { c.httpClient = hc } }
+
+// WithHTTPClient provides a custom *http.Client for SyncHTTPFile and SyncHTTPDir.
+func WithHTTPClient(hc *http.Client) Option { return func(c *config) { c.httpClient = hc } }
+
+// WithContext binds cancellation and deadlines across local, SSH, and HTTP operations.
 func WithContext(ctx context.Context) Option {
 	return func(c *config) { c.ctx = ctx }
 }
 
 type codecWS struct {
-	quickWS quick.Workspace
-	lzWS    lz.Workspace
-	runWS   runs.Workspace
-	bwtWS   text.BWTWorkspace
-	lzpWS   text.LZPWorkspace
-	filtBuf []byte
+	quickWS  quick.Workspace
+	lzWS     lz.Workspace
+	runWS    runs.Workspace
+	bwtWS    text.BWTWorkspace
+	lzpWS    text.LZPWorkspace
+	u32Arena []uint32
+	filtBuf  []byte
+	auxBuf   []byte
 }
 
 var codecWSPool = sync.Pool{
@@ -218,7 +296,10 @@ var codecWSPool = sync.Pool{
 }
 
 func acquireCodecWS() *codecWS {
-	return codecWSPool.Get().(*codecWS)
+	ws := codecWSPool.Get().(*codecWS)
+	ws.lzWS.SharedU32 = &ws.u32Arena
+	ws.bwtWS.SharedU32 = &ws.u32Arena
+	return ws
 }
 
 func releaseCodecWS(ws *codecWS) {
@@ -229,8 +310,14 @@ func releaseCodecWS(ws *codecWS) {
 	ws.lzWS.Trim(maxPoolRetain)
 	ws.runWS.Trim(maxPoolRetain)
 	ws.bwtWS.Trim(maxPoolRetain)
+	if cap(ws.u32Arena) > (10<<20)/4 {
+		ws.u32Arena = nil
+	}
 	if cap(ws.filtBuf) > maxPoolRetain {
 		ws.filtBuf = nil
+	}
+	if cap(ws.auxBuf) > maxPoolRetain {
+		ws.auxBuf = nil
 	}
 	codecWSPool.Put(ws)
 }
@@ -247,7 +334,8 @@ const (
 	subFlagLZP      uint8 = 1 << 6
 
 	subChunkSizeFast = 1 << 20
-	subChunkSizeHigh = 4 << 20
+	subChunkSizeMed  = 1 << 20
+	subChunkSizeHigh = 1 << 20
 )
 
 func putUvar(dst []byte, v uint64) []byte {
@@ -275,14 +363,184 @@ func zigZagDecode(u uint64) int64 {
 	return int64(u>>1) ^ -int64(u&1)
 }
 
+func chunkSizeForLevel(level int) int {
+	switch {
+	case level <= LevelFast:
+		return subChunkSizeFast
+	case level == LevelDefault:
+		return subChunkSizeMed
+	default:
+		return subChunkSizeHigh
+	}
+}
+
+type rawStreamSpec struct {
+	data        []byte
+	allowBWT    bool
+	allowFilter bool
+}
+
+// compressStreams encodes multiple streams using a single shared, LPT-ordered worker pool
+// so small streams do not spawn excess 32 MiB LZ/BWT workspaces concurrently with large chunks.
+func compressStreams(specs []rawStreamSpec, level int, workers int, donatedU32 []uint32, ctx context.Context) ([][]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	outStreams := make([][]byte, len(specs))
+	cSize := chunkSizeForLevel(level)
+
+	type chunkJob struct {
+		sIdx int
+		cIdx int
+		size int
+	}
+	var jobs []chunkJob
+	perStreamChunks := make([][][]byte, len(specs))
+	remInStream := make([]atomic.Int32, len(specs))
+	var totalRaw int
+
+	for sIdx := range specs {
+		src := specs[sIdx].data
+		if len(src) == 0 {
+			outStreams[sIdx] = []byte{0}
+			continue
+		}
+		totalRaw += len(src)
+		nC := (len(src) + cSize - 1) / cSize
+		perStreamChunks[sIdx] = make([][]byte, nC)
+		remInStream[sIdx].Store(int32(nC))
+		for cIdx := range nC {
+			s := cIdx * cSize
+			e := min(len(src), s+cSize)
+			jobs = append(jobs, chunkJob{sIdx: sIdx, cIdx: cIdx, size: e - s})
+		}
+	}
+
+	if len(jobs) == 0 {
+		return outStreams, nil
+	}
+
+	// Insertion-sort jobs descending by chunk size (LPT) so largest chunks start first.
+	for i := 1; i < len(jobs); i++ {
+		cur := jobs[i]
+		j := i - 1
+		for j >= 0 && jobs[j].size < cur.size {
+			jobs[j+1] = jobs[j]
+			j--
+		}
+		jobs[j+1] = cur
+	}
+
+	runJob := func(jb chunkJob, ws *codecWS) {
+		sp := &specs[jb.sIdx]
+		src := sp.data
+		s := jb.cIdx * cSize
+		e := min(len(src), s+cSize)
+		perStreamChunks[jb.sIdx][jb.cIdx] = encodeSubChunk(src[s:e], level, sp.allowBWT, sp.allowFilter, ws)
+		if remInStream[jb.sIdx].Add(-1) == 0 {
+			sp.data = nil
+		}
+	}
+
+	nW := min(workers, len(jobs))
+	if level >= LevelDefault && nW > 4 && totalRaw <= 32<<20 {
+		nW = 4
+	}
+
+	if nW <= 1 {
+		ws := acquireCodecWS()
+		if cap(donatedU32) > cap(ws.u32Arena) {
+			ws.u32Arena = donatedU32[:0]
+		}
+		donatedU32 = nil
+		for _, jb := range jobs {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					releaseCodecWS(ws)
+					return nil, err
+				}
+			}
+			runJob(jb, ws)
+		}
+		releaseCodecWS(ws)
+	} else {
+		var fe firstErr
+		var nextJob atomic.Uint32
+		var wg sync.WaitGroup
+		wg.Add(nW)
+		for wIdx := range nW {
+			var donated []uint32
+			if wIdx == 0 {
+				donated = donatedU32
+				donatedU32 = nil
+			}
+			go func(don []uint32) {
+				defer wg.Done()
+				ws := acquireCodecWS()
+				if cap(don) > cap(ws.u32Arena) {
+					ws.u32Arena = don[:0]
+				}
+				don = nil
+				defer releaseCodecWS(ws)
+				for {
+					if fe.Failed() {
+						return
+					}
+					if ctx != nil {
+						if err := ctx.Err(); err != nil {
+							fe.Set(err)
+							return
+						}
+					}
+					idx := int(nextJob.Add(1) - 1)
+					if idx >= len(jobs) {
+						return
+					}
+					runJob(jobs[idx], ws)
+				}
+			}(donated)
+		}
+		wg.Wait()
+		if err := fe.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	for sIdx, chunks := range perStreamChunks {
+		if chunks == nil {
+			continue
+		}
+		total := 10
+		for _, c := range chunks {
+			total += len(c)
+		}
+		out := make([]byte, 0, total)
+		out = putUvar(out, uint64(len(chunks)))
+		for _, c := range chunks {
+			out = append(out, c...)
+		}
+		outStreams[sIdx] = out
+	}
+	return outStreams, nil
+}
+
 func compressStream(src []byte, level int, allowBWT bool, allowFilter bool, workers int) []byte {
+	out, _ := compressStreamCtx(nil, src, level, allowBWT, allowFilter, workers)
+	return out
+}
+
+func compressStreamCtx(ctx context.Context, src []byte, level int, allowBWT bool, allowFilter bool, workers int) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if len(src) == 0 {
-		return []byte{0}
+		return []byte{0}, nil
 	}
-	cSize := subChunkSizeHigh
-	if level == LevelFast {
-		cSize = subChunkSizeFast
-	}
+	cSize := chunkSizeForLevel(level)
 	nChunks := (len(src) + cSize - 1) / cSize
 	chunks := make([][]byte, nChunks)
 
@@ -295,16 +553,19 @@ func compressStream(src []byte, level int, allowBWT bool, allowFilter bool, work
 	if nChunks == 1 || workers <= 1 {
 		ws := acquireCodecWS()
 		for i := range nChunks {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					releaseCodecWS(ws)
+					return nil, err
+				}
+			}
 			encodeOne(i, ws)
 		}
 		releaseCodecWS(ws)
 	} else {
+		var fe firstErr
 		nW := min(workers, nChunks)
-		ch := make(chan int, nChunks)
-		for i := range nChunks {
-			ch <- i
-		}
-		close(ch)
+		var nextIdx atomic.Uint32
 		var wg sync.WaitGroup
 		wg.Add(nW)
 		for range nW {
@@ -312,12 +573,28 @@ func compressStream(src []byte, level int, allowBWT bool, allowFilter bool, work
 				defer wg.Done()
 				ws := acquireCodecWS()
 				defer releaseCodecWS(ws)
-				for idx := range ch {
+				for {
+					if fe.Failed() {
+						return
+					}
+					if ctx != nil {
+						if err := ctx.Err(); err != nil {
+							fe.Set(err)
+							return
+						}
+					}
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= nChunks {
+						return
+					}
 					encodeOne(idx, ws)
 				}
 			}()
 		}
 		wg.Wait()
+		if err := fe.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	total := 10
@@ -329,7 +606,7 @@ func compressStream(src []byte, level int, allowBWT bool, allowFilter bool, work
 	for _, c := range chunks {
 		out = append(out, c...)
 	}
-	return out
+	return out, nil
 }
 
 func encodeSubChunk(chunk []byte, level int, allowBWT bool, allowFilter bool, ws *codecWS) []byte {
@@ -363,53 +640,81 @@ func encodeSubChunk(chunk []byte, level int, allowBWT bool, allowFilter bool, ws
 
 	if level == LevelFast {
 		if len(work) <= quick.MaxBlock {
-			comp := quick.Encode(work, &ws.quickWS)
+			comp := quick.EncodeScratch(work, &ws.quickWS)
 			if len(comp) > 0 && len(comp)+16 < rawLen {
-				return packSubHeader(rawLen, subCodecQuick, spans, dStride, nil, 0, 0, comp)
+				return packSubHeader(rawLen, subCodecQuick, spans, dStride, nil, 0, 0, nil, comp)
 			}
 		}
 		return emitStored()
 	}
 
+	if rawLen > 512<<10 {
+		needU32 := 2293760
+		if level >= LevelBest {
+			needU32 = 4521984
+		}
+		if allowBWT && rawLen > needU32 {
+			needU32 = rawLen
+		}
+		if cap(ws.u32Arena) < needU32 {
+			ws.u32Arena = make([]uint32, 0, needU32)
+		}
+	}
+
 	var best []byte
-	lzComp := lz.Encode(work, &ws.lzWS, level)
+	lzComp := lz.EncodeScratch(work, &ws.lzWS, level)
 	if len(lzComp) > 0 && len(lzComp)+16 < rawLen {
-		best = packSubHeader(rawLen, subCodecLZ, spans, dStride, nil, 0, 0, lzComp)
+		best = packSubHeader(rawLen, subCodecLZ, spans, dStride, nil, 0, 0, nil, lzComp)
 	}
 
 	if allowBWT && len(spans) == 0 && dStride == 0 && len(chunk) <= (4<<20) {
 		isTxt := isTextLike(chunk)
-		bwtWork := chunk
-		var dictBytes []byte
-		if isTxt && len(chunk) >= 2048 && len(chunk) < 256*1024 {
-			if wd, db := text.BuildWordDict(chunk); wd != nil {
-				enc := wd.Encode(chunk, nil)
-				if len(enc)+len(db)+32 < len(chunk) {
-					bwtWork = enc
-					dictBytes = db
+		skipBWT := !isTxt && rawLen >= 65536 &&
+			(best == nil || len(best) > rawLen-(rawLen>>3)) &&
+			delta.SampleEntropyQ16(chunk) >= 491520
+		if !skipBWT {
+			bwtWork := chunk
+			var dictBytes []byte
+			if isTxt && rawLen >= 2048 && rawLen < 256*1024 {
+				if wd, db := text.BuildWordDict(chunk); wd != nil {
+					if cap(ws.filtBuf) < rawLen*2 {
+						ws.filtBuf = make([]byte, rawLen*2)
+					}
+					enc := wd.Encode(chunk, ws.filtBuf[:0:rawLen])
+					if len(enc)+len(db)+32 < rawLen {
+						bwtWork = enc
+						dictBytes = db
+					}
 				}
 			}
-		}
-		bwtOut := text.BWTEncode(bwtWork, nil, &ws.bwtWS)
-		runComp := runs.Encode(bwtOut[20:], &ws.runWS)
-		payload := make([]byte, 20+len(runComp))
-		copy(payload[:20], bwtOut[:20])
-		copy(payload[20:], runComp)
-		cand := packSubHeader(rawLen, subCodecBWT, nil, 0, dictBytes, uint32(len(bwtWork)), 0, payload)
-		if len(cand) < rawLen && (best == nil || len(cand) < len(best)) {
-			best = cand
-		}
+			ws.auxBuf = text.BWTEncode(bwtWork, ws.auxBuf[:0], &ws.bwtWS)
+			runComp := runs.EncodeScratch(ws.auxBuf[20:], &ws.runWS)
+			if len(runComp) > 0 {
+				candLen := bwtSubChunkSize(rawLen, dictBytes, uint32(len(bwtWork)), 0, 20+len(runComp))
+				if candLen < rawLen && (best == nil || candLen < len(best)) {
+					best = packSubHeader(rawLen, subCodecBWT, nil, 0, dictBytes, uint32(len(bwtWork)), 0, ws.auxBuf[:20], runComp)
+				}
+			}
 
-		if isTxt {
-			if lzpOut, ok := text.LZPEncode(bwtWork, 48, nil, &ws.lzpWS); ok && len(lzpOut) < (1<<24) {
-				bwtOut2 := text.BWTEncode(lzpOut, nil, &ws.bwtWS)
-				runComp2 := runs.Encode(bwtOut2[20:], &ws.runWS)
-				payload2 := make([]byte, 20+len(runComp2))
-				copy(payload2[:20], bwtOut2[:20])
-				copy(payload2[20:], runComp2)
-				cand2 := packSubHeader(rawLen, subCodecBWT, nil, 0, dictBytes, uint32(len(bwtWork)), uint32(len(lzpOut)), payload2)
-				if len(cand2) < rawLen && (best == nil || len(cand2) < len(best)) {
-					best = cand2
+			if isTxt {
+				var lzpDst []byte
+				if len(dictBytes) > 0 {
+					lzpDst = ws.filtBuf[rawLen:rawLen]
+				} else {
+					lzpDst = ws.filtBuf[:0]
+				}
+				if lzpOut, ok := text.LZPEncode(bwtWork, 48, lzpDst, &ws.lzpWS); ok && len(lzpOut) < (1<<24) {
+					if len(dictBytes) == 0 {
+						ws.filtBuf = lzpOut
+					}
+					ws.auxBuf = text.BWTEncode(lzpOut, ws.auxBuf[:0], &ws.bwtWS)
+					runComp2 := runs.EncodeScratch(ws.auxBuf[20:], &ws.runWS)
+					if len(runComp2) > 0 {
+						candLen2 := bwtSubChunkSize(rawLen, dictBytes, uint32(len(bwtWork)), uint32(len(lzpOut)), 20+len(runComp2))
+						if candLen2 < rawLen && (best == nil || candLen2 < len(best)) {
+							best = packSubHeader(rawLen, subCodecBWT, nil, 0, dictBytes, uint32(len(bwtWork)), uint32(len(lzpOut)), ws.auxBuf[:20], runComp2)
+						}
+					}
 				}
 			}
 		}
@@ -421,7 +726,22 @@ func encodeSubChunk(chunk []byte, level int, allowBWT bool, allowFilter bool, ws
 	return best
 }
 
-func packSubHeader(rawLen int, codec uint8, spans []exe.CodeSpan, dStride uint8, dictBytes []byte, midLen, lzpLen uint32, payload []byte) []byte {
+func uvarSize(v uint64) int {
+	return (bits.Len64(v|1) + 6) / 7
+}
+
+func bwtSubChunkSize(rawLen int, dictBytes []byte, midLen, lzpLen uint32, payLen int) int {
+	n := uvarSize(uint64(rawLen)) + 1 + uvarSize(uint64(payLen)) + payLen
+	if len(dictBytes) > 0 {
+		n += uvarSize(uint64(len(dictBytes))) + len(dictBytes) + uvarSize(uint64(midLen))
+	}
+	if lzpLen > 0 {
+		n += uvarSize(uint64(lzpLen))
+	}
+	return n
+}
+
+func packSubHeader(rawLen int, codec uint8, spans []exe.CodeSpan, dStride uint8, dictBytes []byte, midLen, lzpLen uint32, prefix, payload []byte) []byte {
 	flags := codec
 	if len(spans) > 0 {
 		flags |= subFlagExe
@@ -435,10 +755,11 @@ func packSubHeader(rawLen int, codec uint8, spans []exe.CodeSpan, dStride uint8,
 	if lzpLen > 0 {
 		flags |= subFlagLZP
 	}
-	out := make([]byte, 0, 24+len(dictBytes)+len(spans)*10+len(payload))
+	payLen := len(prefix) + len(payload)
+	out := make([]byte, 0, 24+len(dictBytes)+len(spans)*10+payLen)
 	out = putUvar(out, uint64(rawLen))
 	out = append(out, flags)
-	out = putUvar(out, uint64(len(payload)))
+	out = putUvar(out, uint64(payLen))
 	if len(spans) > 0 {
 		out = encodeSpans(out, spans)
 	}
@@ -453,6 +774,7 @@ func packSubHeader(rawLen int, codec uint8, spans []exe.CodeSpan, dStride uint8,
 	if lzpLen > 0 {
 		out = putUvar(out, uint64(lzpLen))
 	}
+	out = append(out, prefix...)
 	out = append(out, payload...)
 	return out
 }
@@ -496,7 +818,19 @@ func decodeSpans(src []byte, pos int, rawLen uint64) ([]exe.CodeSpan, int, bool)
 	return spans, p, true
 }
 
-func decompressStream(src []byte, pos int, expectedTotal int, maxMem int64, workers int) ([]byte, int, error) {
+type chunkSlice struct {
+	rawOff  int
+	rawLen  int
+	flags   uint8
+	spans   []exe.CodeSpan
+	dStride uint8
+	dict    []byte
+	midLen  int
+	lzpLen  int
+	payload []byte
+}
+
+func parseStreamMetas(src []byte, pos int, expectedTotal int, maxMem int64) ([]chunkSlice, int, error) {
 	if expectedTotal < 0 || int64(expectedTotal) > maxMem {
 		return nil, pos, ErrLimitExceeded
 	}
@@ -522,17 +856,6 @@ func decompressStream(src []byte, pos int, expectedTotal int, maxMem int64, work
 		return nil, pos, ErrLimitExceeded
 	}
 
-	type chunkSlice struct {
-		rawOff  int
-		rawLen  int
-		flags   uint8
-		spans   []exe.CodeSpan
-		dStride uint8
-		dict    []byte
-		midLen  int
-		lzpLen  int
-		payload []byte
-	}
 	metas := make([]chunkSlice, nChunks)
 	accRaw := 0
 
@@ -609,7 +932,6 @@ func decompressStream(src []byte, pos int, expectedTotal int, maxMem int64, work
 					maxLZP = uint64(m.midLen)
 				}
 				lzpU, p4, okL := readUvar(src, p)
-				// LZP output is strictly smaller than its input (midLen or rLen), blocking BWT workspace amplification.
 				if !okL || lzpU == 0 || lzpU >= maxLZP || lzpU >= 1<<24 {
 					return nil, pos, ErrCorrupt
 				}
@@ -629,143 +951,290 @@ func decompressStream(src []byte, pos int, expectedTotal int, maxMem int64, work
 	if accRaw != expectedTotal {
 		return nil, pos, ErrCorrupt
 	}
+	return metas, p, nil
+}
 
-	out := make([]byte, expectedTotal)
-	var fe firstErr
+func decodeChunkSlice(m *chunkSlice, out []byte, ws *codecWS) error {
+	dst := out[m.rawOff : m.rawOff+m.rawLen : m.rawOff+m.rawLen]
+	codec := m.flags & 0x07
+	switch codec {
+	case subCodecStored:
+		copy(dst, m.payload)
+		return nil
+	case subCodecQuick:
+		if m.rawLen > quick.MaxBlock {
+			return ErrCorrupt
+		}
+		dec, ok := quick.Decode(m.payload, m.rawLen, dst, &ws.quickWS)
+		if !ok || len(dec) != m.rawLen {
+			return ErrCorrupt
+		}
+	case subCodecLZ:
+		dec, ok := lz.Decode(m.payload, m.rawLen, dst, &ws.lzWS)
+		if !ok || len(dec) != m.rawLen {
+			return ErrCorrupt
+		}
+	case subCodecBWT:
+		if len(m.payload) < 20 {
+			return ErrCorrupt
+		}
+		hasDict := len(m.dict) > 0
+		hasLZP := m.lzpLen > 0
+		targetBWT := m.rawLen
+		if hasDict {
+			targetBWT = m.midLen
+		}
+		if hasLZP {
+			targetBWT = m.lzpLen
+		}
+		if targetBWT <= 0 || targetBWT >= 1<<24 {
+			return ErrCorrupt
+		}
+		runRaw, ok := runs.Decode(m.payload[20:], targetBWT, ws.filtBuf[:0], &ws.runWS)
+		if !ok || len(runRaw) != targetBWT {
+			return ErrCorrupt
+		}
+		ws.filtBuf = runRaw
 
-	decodeOne := func(idx int, ws *codecWS) {
-		m := &metas[idx]
-		dst := out[m.rawOff : m.rawOff+m.rawLen]
-		codec := m.flags & 0x07
-		switch codec {
-		case subCodecStored:
-			copy(dst, m.payload)
-			return
-		case subCodecQuick:
-			if m.rawLen > quick.MaxBlock {
-				fe.Set(ErrCorrupt)
-				return
+		if !hasLZP && !hasDict {
+			bwtDec, ok := text.BWTDecodeParts(m.payload[:20], runRaw, dst[:0:m.rawLen], &ws.bwtWS)
+			if !ok || len(bwtDec) != m.rawLen {
+				return ErrCorrupt
 			}
-			dec, ok := quick.Decode(m.payload, m.rawLen, dst, &ws.quickWS)
-			if !ok || len(dec) != m.rawLen {
-				fe.Set(ErrCorrupt)
-				return
+		} else {
+			bwtDec, ok := text.BWTDecodeParts(m.payload[:20], runRaw, ws.auxBuf[:0], &ws.bwtWS)
+			if !ok || len(bwtDec) != targetBWT {
+				return ErrCorrupt
 			}
-		case subCodecLZ:
-			dec, ok := lz.Decode(m.payload, m.rawLen, dst, &ws.lzWS)
-			if !ok || len(dec) != m.rawLen {
-				fe.Set(ErrCorrupt)
-				return
-			}
-		case subCodecBWT:
-			if len(m.payload) < 20 {
-				fe.Set(ErrCorrupt)
-				return
-			}
-			targetBWT := m.rawLen
-			if len(m.dict) > 0 {
-				targetBWT = m.midLen
-			}
-			if m.lzpLen > 0 {
-				targetBWT = m.lzpLen
-			}
-			if targetBWT <= 0 || targetBWT >= 1<<24 {
-				fe.Set(ErrCorrupt)
-				return
-			}
-			runRaw, ok := runs.Decode(m.payload[20:], targetBWT, nil, &ws.runWS)
-			if !ok || len(runRaw) != targetBWT {
-				fe.Set(ErrCorrupt)
-				return
-			}
-			bwtIn := make([]byte, 20+len(runRaw))
-			copy(bwtIn[:20], m.payload[:20])
-			copy(bwtIn[20:], runRaw)
-			bwtDec, ok := text.BWTDecode(bwtIn, nil, &ws.bwtWS)
-			if !ok {
-				fe.Set(ErrCorrupt)
-				return
-			}
+			ws.auxBuf = bwtDec
 			cur := bwtDec
-			if m.lzpLen > 0 {
+			if hasLZP {
 				afterLZP := m.rawLen
-				if len(m.dict) > 0 {
+				var lzpDst []byte
+				if hasDict {
 					afterLZP = m.midLen
+					if cap(ws.filtBuf) < afterLZP {
+						ws.filtBuf = make([]byte, 0, afterLZP)
+					}
+					lzpDst = ws.filtBuf[:0]
+				} else {
+					lzpDst = dst[:0:m.rawLen]
 				}
-				var okL bool
-				cur, okL = text.LZPDecode(cur, afterLZP, nil, &ws.lzpWS)
-				if !okL || len(cur) != afterLZP {
-					fe.Set(ErrCorrupt)
-					return
+				decLZP, okL := text.LZPDecode(cur, afterLZP, lzpDst, &ws.lzpWS)
+				if !okL || len(decLZP) != afterLZP {
+					return ErrCorrupt
 				}
+				if hasDict {
+					ws.filtBuf = decLZP
+				} else if m.rawLen > 0 && &decLZP[0] != &dst[0] {
+					copy(dst, decLZP)
+				}
+				cur = decLZP
 			}
-			if len(m.dict) > 0 {
+			if hasDict {
 				wd, okD := text.ParseWordDict(m.dict)
 				if !okD {
-					fe.Set(ErrCorrupt)
-					return
+					return ErrCorrupt
 				}
-				var okW bool
-				cur, okW = wd.Decode(cur, dst[:0:m.rawLen], m.rawLen)
-				if !okW || len(cur) != m.rawLen {
-					fe.Set(ErrCorrupt)
-					return
+				decWD, okW := wd.Decode(cur, dst[:0:m.rawLen], m.rawLen)
+				if !okW || len(decWD) != m.rawLen {
+					return ErrCorrupt
+				}
+				if m.rawLen > 0 && &decWD[0] != &dst[0] {
+					copy(dst, decWD)
 				}
 			}
-			if len(cur) != m.rawLen {
-				fe.Set(ErrCorrupt)
-				return
-			}
-			copy(dst, cur)
-		default:
-			fe.Set(ErrCorrupt)
-			return
 		}
+	default:
+		return ErrCorrupt
+	}
 
-		if m.dStride != 0 {
-			if !delta.DecodeInPlace(dst, m.dStride) {
-				fe.Set(ErrCorrupt)
-				return
-			}
+	if m.dStride != 0 {
+		if !delta.DecodeInPlace(dst, m.dStride) {
+			return ErrCorrupt
 		}
-		if len(m.spans) > 0 {
-			exe.FilterInverse(dst, m.spans)
+	}
+	if len(m.spans) > 0 {
+		exe.FilterInverse(dst, m.spans)
+	}
+	return nil
+}
+
+type compStreamSpec struct {
+	src           []byte
+	expectedTotal int
+}
+
+func decompressStreams(specs []compStreamSpec, maxMem int64, workers int, ctx context.Context) ([][]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	outs := make([][]byte, len(specs))
+	allMetas := make([][]chunkSlice, len(specs))
+	type decJob struct {
+		sIdx int
+		cIdx int
+		size int
+	}
+	var jobs []decJob
+
+	for sIdx, sp := range specs {
+		metas, endP, err := parseStreamMetas(sp.src, 0, sp.expectedTotal, maxMem)
+		if err != nil {
+			return nil, err
+		}
+		if endP != len(sp.src) {
+			return nil, ErrCorrupt
+		}
+		if len(metas) == 0 {
+			continue
+		}
+		outs[sIdx] = make([]byte, sp.expectedTotal)
+		allMetas[sIdx] = metas
+		for cIdx := range metas {
+			jobs = append(jobs, decJob{sIdx: sIdx, cIdx: cIdx, size: metas[cIdx].rawLen})
 		}
 	}
 
-	if nChunks == 1 || workers <= 1 {
+	if len(jobs) == 0 {
+		return outs, nil
+	}
+
+	for i := 1; i < len(jobs); i++ {
+		cur := jobs[i]
+		j := i - 1
+		for j >= 0 && jobs[j].size < cur.size {
+			jobs[j+1] = jobs[j]
+			j--
+		}
+		jobs[j+1] = cur
+	}
+
+	if len(jobs) == 1 || workers <= 1 {
 		ws := acquireCodecWS()
-		for i := range nChunks {
-			decodeOne(i, ws)
-			if fe.Failed() {
-				break
+		defer releaseCodecWS(ws)
+		for _, jb := range jobs {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			if err := decodeChunkSlice(&allMetas[jb.sIdx][jb.cIdx], outs[jb.sIdx], ws); err != nil {
+				return nil, err
 			}
 		}
-		releaseCodecWS(ws)
-	} else {
-		nW := min(workers, nChunks)
-		ch := make(chan int, nChunks)
-		for i := range nChunks {
-			ch <- i
-		}
-		close(ch)
-		var wg sync.WaitGroup
-		wg.Add(nW)
-		for range nW {
-			go func() {
-				defer wg.Done()
-				ws := acquireCodecWS()
-				defer releaseCodecWS(ws)
-				for idx := range ch {
-					if fe.Failed() {
+		return outs, nil
+	}
+
+	var fe firstErr
+	nW := min(workers, len(jobs))
+	var nextJob atomic.Uint32
+	var wg sync.WaitGroup
+	wg.Add(nW)
+	for range nW {
+		go func() {
+			defer wg.Done()
+			ws := acquireCodecWS()
+			defer releaseCodecWS(ws)
+			for {
+				if fe.Failed() {
+					return
+				}
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						fe.Set(err)
 						return
 					}
-					decodeOne(idx, ws)
 				}
-			}()
-		}
-		wg.Wait()
+				idx := int(nextJob.Add(1) - 1)
+				if idx >= len(jobs) {
+					return
+				}
+				jb := jobs[idx]
+				if err := decodeChunkSlice(&allMetas[jb.sIdx][jb.cIdx], outs[jb.sIdx], ws); err != nil {
+					fe.Set(err)
+					return
+				}
+			}
+		}()
 	}
+	wg.Wait()
+	if err := fe.Err(); err != nil {
+		return nil, err
+	}
+	return outs, nil
+}
+
+func decompressStream(src []byte, pos int, expectedTotal int, maxMem int64, workers int) ([]byte, int, error) {
+	return decompressStreamCtx(nil, src, pos, expectedTotal, maxMem, workers)
+}
+
+func decompressStreamCtx(ctx context.Context, src []byte, pos int, expectedTotal int, maxMem int64, workers int) ([]byte, int, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, pos, err
+		}
+	}
+	metas, p, err := parseStreamMetas(src, pos, expectedTotal, maxMem)
+	if err != nil {
+		return nil, pos, err
+	}
+	if len(metas) == 0 {
+		return nil, p, nil
+	}
+
+	out := make([]byte, expectedTotal)
+	nChunks := len(metas)
+	if nChunks == 1 || workers <= 1 {
+		ws := acquireCodecWS()
+		defer releaseCodecWS(ws)
+		for i := range nChunks {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, pos, err
+				}
+			}
+			if err := decodeChunkSlice(&metas[i], out, ws); err != nil {
+				return nil, pos, err
+			}
+		}
+		return out, p, nil
+	}
+
+	var fe firstErr
+	nW := min(workers, nChunks)
+	var nextIdx atomic.Uint32
+	var wg sync.WaitGroup
+	wg.Add(nW)
+	for range nW {
+		go func() {
+			defer wg.Done()
+			ws := acquireCodecWS()
+			defer releaseCodecWS(ws)
+			for {
+				if fe.Failed() {
+					return
+				}
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						fe.Set(err)
+						return
+					}
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= nChunks {
+					return
+				}
+				if err := decodeChunkSlice(&metas[idx], out, ws); err != nil {
+					fe.Set(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 
 	if err := fe.Err(); err != nil {
 		return nil, pos, err

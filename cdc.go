@@ -1,13 +1,15 @@
 // Content-defined chunking and root-confined filesystem primitives:
-//   - Normalized dual-mask 64-bit Gear-hash FastCDC with SHA-256-128 chunk digests
-//   - os.OpenRoot symlink-confined directory traversal, atomic temp-file writes, and bottom-up pruning
+//   - Normalized dual-mask 64-bit Gear-hash FastCDC (4x unrolled) with SHA-256-128 chunk digests
+//   - os.OpenRoot symlink-confined directory traversal, O_EXCL fast-path writes, and bottom-up pruning
 package zd
 
 import (
 	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -20,8 +22,21 @@ import (
 	"time"
 )
 
-// TreeEntry represents a normalized directory or regular file inside a directory tree.
-type TreeEntry struct {
+const (
+	scanScratchSize = 128 << 10
+	cdcScratchSize  = 256 << 10
+)
+
+var scanBufPool = sync.Pool{
+	New: func() any { return new([scanScratchSize]byte) },
+}
+
+var cdcStreamPool = sync.Pool{
+	New: func() any { return new([cdcScratchSize]byte) },
+}
+
+// treeEntry represents a normalized directory or regular file inside a directory tree.
+type treeEntry struct {
 	Path    string
 	Mode    fs.FileMode
 	ModTime int64 // UTC Unix seconds
@@ -39,8 +54,14 @@ func digest128(b []byte) [16]byte {
 }
 
 func validateRelPath(p string) bool {
-	if p == "" || len(p) > 4096 || strings.HasPrefix(p, "/") || strings.ContainsRune(p, 0) || strings.ContainsRune(p, '\\') {
+	if p == "" || len(p) > 4096 || p[0] == '/' {
 		return false
+	}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c < 0x20 || c == 0x7F || c == '\\' || c == ':' {
+			return false
+		}
 	}
 	clean := path.Clean(p)
 	if clean != p || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
@@ -54,31 +75,57 @@ func validateRelPath(p string) bool {
 	return true
 }
 
+func isRootCaseInsensitive(root *os.Root) (bool, error) {
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	lowName := ".zd.ci." + hex.EncodeToString(rnd[:]) + ".tmp"
+	upName := strings.ToUpper(lowName)
+	f, err := root.OpenFile(lowName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return false, err
+	}
+	_ = f.Close()
+	defer func() { _ = root.Remove(lowName) }()
+
+	stLow, err1 := root.Lstat(lowName)
+	if err1 != nil {
+		return false, err1
+	}
+	stUp, err2 := root.Lstat(upName)
+	if err2 != nil {
+		return false, nil
+	}
+	return os.SameFile(stLow, stUp), nil
+}
+
 // walkTreeMeta performs a fast metadata-only os.OpenRoot walk in deterministic sorted order.
-func walkTreeMeta(rootDir string, cfg config) ([]TreeEntry, error) {
+func walkTreeMeta(rootDir string, cfg config) ([]treeEntry, error) {
+	if err := cfg.ctxErr(); err != nil {
+		return nil, err
+	}
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
 
-	var entries []TreeEntry
+	var entries []treeEntry
 	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if rel == "." {
-			return nil
-		}
 		if err := cfg.ctxErr(); err != nil {
 			return err
+		}
+		if rel == "." {
+			return nil
 		}
 		typ := d.Type()
 		if !typ.IsDir() && !typ.IsRegular() {
 			return nil
 		}
 		if !validateRelPath(rel) {
-			return ErrCorrupt
+			return fmt.Errorf("zd: unsupported relative path %q", rel)
 		}
 		info, err := d.Info()
 		if err != nil {
@@ -86,7 +133,7 @@ func walkTreeMeta(rootDir string, cfg config) ([]TreeEntry, error) {
 		}
 		mode := info.Mode() & (fs.ModeDir | fs.ModePerm)
 		if typ.IsDir() {
-			entries = append(entries, TreeEntry{
+			entries = append(entries, treeEntry{
 				Path:    rel,
 				Mode:    mode | fs.ModeDir,
 				ModTime: info.ModTime().UTC().Unix(),
@@ -95,9 +142,9 @@ func walkTreeMeta(rootDir string, cfg config) ([]TreeEntry, error) {
 		}
 		sz := info.Size()
 		if sz < 0 {
-			return ErrCorrupt
+			return fmt.Errorf("zd: negative file size on %q", rel)
 		}
-		entries = append(entries, TreeEntry{
+		entries = append(entries, treeEntry{
 			Path:    rel,
 			Mode:    mode,
 			ModTime: info.ModTime().UTC().Unix(),
@@ -108,40 +155,48 @@ func walkTreeMeta(rootDir string, cfg config) ([]TreeEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	slices.SortFunc(entries, func(a, b TreeEntry) int {
+	slices.SortFunc(entries, func(a, b treeEntry) int {
 		return cmp.Compare(a.Path, b.Path)
 	})
 	return entries, nil
 }
 
 // scanTree walks rootDir safely under os.OpenRoot and computes parallel CRC-32C + SHA-256-128 digests.
-func scanTree(rootDir string, keepData bool, cfg config) ([]TreeEntry, error) {
+func scanTree(rootDir string, keepData bool, cfg config) ([]treeEntry, error) {
+	entries, _, err := scanTreeOpt(rootDir, keepData, 0, cfg)
+	return entries, err
+}
+
+func scanTreeOpt(rootDir string, keepData bool, cdcBits uint, cfg config) ([]treeEntry, [][][16]byte, error) {
+	if err := cfg.ctxErr(); err != nil {
+		return nil, nil, err
+	}
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer root.Close()
 
 	rfs := root.FS()
-	var entries []TreeEntry
+	var entries []treeEntry
 	var totalBytes int64
 
 	err = fs.WalkDir(rfs, ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if rel == "." {
-			return nil
-		}
 		if err := cfg.ctxErr(); err != nil {
 			return err
+		}
+		if rel == "." {
+			return nil
 		}
 		typ := d.Type()
 		if !typ.IsDir() && !typ.IsRegular() {
 			return nil
 		}
 		if !validateRelPath(rel) {
-			return ErrCorrupt
+			return fmt.Errorf("zd: unsupported relative path %q", rel)
 		}
 		info, err := d.Info()
 		if err != nil {
@@ -149,7 +204,7 @@ func scanTree(rootDir string, keepData bool, cfg config) ([]TreeEntry, error) {
 		}
 		mode := info.Mode() & (fs.ModeDir | fs.ModePerm)
 		if typ.IsDir() {
-			entries = append(entries, TreeEntry{
+			entries = append(entries, treeEntry{
 				Path:    rel,
 				Mode:    mode | fs.ModeDir,
 				ModTime: info.ModTime().UTC().Unix(),
@@ -158,7 +213,7 @@ func scanTree(rootDir string, keepData bool, cfg config) ([]TreeEntry, error) {
 		}
 		sz := info.Size()
 		if sz < 0 {
-			return ErrCorrupt
+			return fmt.Errorf("zd: negative file size on %q", rel)
 		}
 		if keepData {
 			if sz > cfg.maxMemory-totalBytes {
@@ -166,7 +221,7 @@ func scanTree(rootDir string, keepData bool, cfg config) ([]TreeEntry, error) {
 			}
 			totalBytes += sz
 		}
-		entries = append(entries, TreeEntry{
+		entries = append(entries, treeEntry{
 			Path:    rel,
 			Mode:    mode,
 			ModTime: info.ModTime().UTC().Unix(),
@@ -175,12 +230,17 @@ func scanTree(rootDir string, keepData bool, cfg config) ([]TreeEntry, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	slices.SortFunc(entries, func(a, b TreeEntry) int {
+	slices.SortFunc(entries, func(a, b treeEntry) int {
 		return cmp.Compare(a.Path, b.Path)
 	})
+
+	var cdcDigests [][][16]byte
+	if cdcBits > 0 {
+		cdcDigests = make([][][16]byte, len(entries))
+	}
 
 	var fileIdxs []int
 	for i := range entries {
@@ -189,13 +249,17 @@ func scanTree(rootDir string, keepData bool, cfg config) ([]TreeEntry, error) {
 		}
 	}
 	if len(fileIdxs) == 0 {
-		return entries, nil
+		return entries, cdcDigests, nil
 	}
 
 	var fe firstErr
 	var memUsed atomic.Int64
 
-	processFile := func(idx int) {
+	processFile := func(idx int, scratch *[scanScratchSize]byte) {
+		if err := cfg.ctxErr(); err != nil {
+			fe.Set(err)
+			return
+		}
 		e := &entries[idx]
 		if e.Size == 0 {
 			e.CRC32 = 0
@@ -222,19 +286,123 @@ func scanTree(rootDir string, keepData bool, cfg config) ([]TreeEntry, error) {
 			e.CRC32 = crc32c(buf)
 			e.Digest = digest128(buf)
 			e.Data = buf
+			if cdcBits > 0 && e.Size >= 512 {
+				spans := splitFastCDC(buf, cdcBits)
+				dgs := make([][16]byte, len(spans))
+				for k := range spans {
+					dgs[k] = spans[k].digest
+				}
+				cdcDigests[idx] = dgs
+			}
+			return
+		}
+
+		if e.Size <= scanScratchSize {
+			b := scratch[:int(e.Size)]
+			if _, err := io.ReadFull(f, b); err != nil {
+				fe.Set(err)
+				return
+			}
+			e.CRC32 = crc32c(b)
+			e.Digest = digest128(b)
+			if cdcBits > 0 && e.Size >= 512 {
+				spans := splitFastCDC(b, cdcBits)
+				dgs := make([][16]byte, len(spans))
+				for k := range spans {
+					dgs[k] = spans[k].digest
+				}
+				cdcDigests[idx] = dgs
+			}
 			return
 		}
 
 		h256 := sha256.New()
-		hCRC := crc32cWriter{crc: 0}
-		buf := make([]byte, int(min(e.Size, 128<<10)))
+		var crc uint32
 		var readN uint64
+		if cdcBits > 0 && e.Size >= 512 {
+			avg := 1 << cdcBits
+			minC := max(256, avg>>2)
+			maxC := avg << 2
+			var cBuf []byte
+			if maxC <= cdcScratchSize/2 {
+				pooled := cdcStreamPool.Get().(*[cdcScratchSize]byte)
+				defer cdcStreamPool.Put(pooled)
+				cBuf = pooled[:]
+			} else {
+				cBuf = make([]byte, maxC*2)
+			}
+			dgs := make([][16]byte, 0, int(e.Size)/avg+2)
+			valid := 0
+			eof := false
+			for {
+				for valid < len(cBuf) && !eof {
+					n, rErr := f.Read(cBuf[valid:])
+					if n > 0 {
+						readN += uint64(n)
+						_, _ = h256.Write(cBuf[valid : valid+n])
+						crc = updateCRC32C(crc, cBuf[valid:valid+n])
+						valid += n
+					}
+					if rErr == io.EOF {
+						eof = true
+						break
+					}
+					if rErr != nil {
+						fe.Set(rErr)
+						return
+					}
+					if valid >= maxC {
+						break
+					}
+				}
+				if valid == 0 {
+					break
+				}
+				pos := 0
+				for pos < valid {
+					rem := valid - pos
+					if !eof && rem < maxC {
+						break
+					}
+					if rem <= minC {
+						dgs = append(dgs, digest128(cBuf[pos:valid]))
+						pos = valid
+						break
+					}
+					maskS := ((uint64(1) << (cdcBits + 1)) - 1) << (64 - (cdcBits + 1))
+					maskL := ((uint64(1) << (cdcBits - 1)) - 1) << (64 - (cdcBits - 1))
+					cut := findFastCDCCut(cBuf, pos, minC, avg, min(valid, pos+maxC), maskS, maskL)
+					dgs = append(dgs, digest128(cBuf[pos:cut]))
+					pos = cut
+				}
+				if pos == valid {
+					valid = 0
+					if eof {
+						break
+					}
+				} else if pos > 0 {
+					copy(cBuf, cBuf[pos:valid])
+					valid -= pos
+				}
+			}
+			if readN != e.Size {
+				fe.Set(fmt.Errorf("zd: concurrent file size change while reading %q", e.Path))
+				return
+			}
+			var sum [32]byte
+			copy(sum[:], h256.Sum(nil))
+			copy(e.Digest[:], sum[:16])
+			e.CRC32 = crc
+			cdcDigests[idx] = dgs
+			return
+		}
+
 		for {
-			n, rErr := f.Read(buf)
+			n, rErr := f.Read(scratch[:])
 			if n > 0 {
 				readN += uint64(n)
-				_, _ = h256.Write(buf[:n])
-				_, _ = hCRC.Write(buf[:n])
+				_, _ = h256.Write(scratch[:n])
+				crc = updateCRC32C(crc, scratch[:n])
 			}
 			if rErr == io.EOF {
 				break
@@ -245,20 +413,22 @@ func scanTree(rootDir string, keepData bool, cfg config) ([]TreeEntry, error) {
 			}
 		}
 		if readN != e.Size {
-			fe.Set(ErrCorrupt)
+			fe.Set(fmt.Errorf("zd: concurrent file size change while reading %q", e.Path))
 			return
 		}
 		var sum [32]byte
 		copy(sum[:], h256.Sum(nil))
 		copy(e.Digest[:], sum[:16])
-		e.CRC32 = hCRC.crc
+		e.CRC32 = crc
 	}
 
 	if len(fileIdxs) == 1 || cfg.workers <= 1 {
+		scratch := scanBufPool.Get().(*[scanScratchSize]byte)
+		defer scanBufPool.Put(scratch)
 		for _, idx := range fileIdxs {
-			processFile(idx)
+			processFile(idx, scratch)
 			if err := fe.Err(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	} else {
@@ -273,30 +443,91 @@ func scanTree(rootDir string, keepData bool, cfg config) ([]TreeEntry, error) {
 		for range nW {
 			go func() {
 				defer wg.Done()
+				scratch := scanBufPool.Get().(*[scanScratchSize]byte)
+				defer scanBufPool.Put(scratch)
 				for idx := range ch {
 					if fe.Failed() {
 						return
 					}
-					processFile(idx)
+					processFile(idx, scratch)
 				}
 			}()
 		}
 		wg.Wait()
 		if err := fe.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
-	return entries, nil
+	return entries, cdcDigests, nil
 }
 
-type crc32cWriter struct {
-	crc uint32
+// computeFileCRCInRoot streams relPath inside root using a pooled scratch buffer and returns
+// its Castagnoli CRC-32C, or ErrBaseMismatch if its regular-file status or byte length differs.
+func computeFileCRCInRoot(root *os.Root, relPath string, expectedSize uint64) (uint32, error) {
+	f, err := root.Open(filepath.FromSlash(relPath))
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if !st.Mode().IsRegular() || st.Size() != int64(expectedSize) {
+		return 0, ErrBaseMismatch
+	}
+	if expectedSize == 0 {
+		return 0, nil
+	}
+	scratch := scanBufPool.Get().(*[scanScratchSize]byte)
+	defer scanBufPool.Put(scratch)
+
+	var crc uint32
+	var readN uint64
+	for {
+		n, rErr := f.Read(scratch[:])
+		if n > 0 {
+			readN += uint64(n)
+			crc = updateCRC32C(crc, scratch[:n])
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return 0, rErr
+		}
+	}
+	if readN != expectedSize {
+		return 0, ErrBaseMismatch
+	}
+	return crc, nil
 }
 
-func (w *crc32cWriter) Write(p []byte) (int, error) {
-	w.crc = updateCRC32C(w.crc, p)
-	return len(p), nil
+// readFileInRoot reads an exact-sized regular file inside root without overallocating.
+func readFileInRoot(root *os.Root, relPath string, expectedSize uint64) ([]byte, error) {
+	if expectedSize == 0 {
+		return nil, nil
+	}
+	f, err := root.Open(filepath.FromSlash(relPath))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Size() != int64(expectedSize) {
+		return nil, ErrBaseMismatch
+	}
+	buf := make([]byte, int(expectedSize))
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
 }
 
 var cdcGear = func() [256]uint64 {
@@ -317,6 +548,191 @@ type cdcSpan struct {
 	digest [16]byte
 }
 
+func findFastCDCCut(data []byte, pos, minC, avg, limit int, maskS, maskL uint64) int {
+	gt := &cdcGear
+	normPivot := min(limit, pos+avg)
+	var h uint64
+	warmEnd := pos + minC
+	i := max(pos, warmEnd-32)
+	sw := data[:warmEnd]
+	for ; i >= 0 && i <= len(sw)-4; i += 4 {
+		u := binary.LittleEndian.Uint32(sw[i:])
+		g0 := gt[byte(u)]
+		g1 := gt[byte(u>>8)]
+		g2 := gt[byte(u>>16)]
+		g3 := gt[byte(u>>24)]
+		p01 := (g0 << 1) + g1
+		p23 := (g2 << 1) + g3
+		h = (h << 4) + (p01 << 2) + p23
+	}
+	for ; i >= 0 && i < len(sw); i++ {
+		h = (h << 1) + gt[sw[i]]
+	}
+
+	s1 := data[:normPivot]
+	for ; i >= 0 && i <= len(s1)-8; i += 8 {
+		u := binary.LittleEndian.Uint64(s1[i:])
+		g0 := gt[byte(u)]
+		g1 := gt[byte(u>>8)]
+		g2 := gt[byte(u>>16)]
+		g3 := gt[byte(u>>24)]
+		g4 := gt[byte(u>>32)]
+		g5 := gt[byte(u>>40)]
+		g6 := gt[byte(u>>48)]
+		g7 := gt[byte(u>>56)]
+		p01 := (g0 << 1) + g1
+		p23 := (g2 << 1) + g3
+		p45 := (g4 << 1) + g5
+		p67 := (g6 << 1) + g7
+		p03 := (p01 << 2) + p23
+		p47 := (p45 << 2) + p67
+		h0 := (h << 1) + g0
+		h1 := (h << 2) + p01
+		h2 := (h1 << 1) + g2
+		h3 := (h << 4) + p03
+		h4 := (h3 << 1) + g4
+		h5 := (h3 << 2) + p45
+		h6 := (h5 << 1) + g6
+		h7 := (h << 8) + (p03 << 4) + p47
+		if (h0&maskS) == 0 || (h1&maskS) == 0 || (h2&maskS) == 0 || (h3&maskS) == 0 ||
+			(h4&maskS) == 0 || (h5&maskS) == 0 || (h6&maskS) == 0 || (h7&maskS) == 0 {
+			switch {
+			case (h0 & maskS) == 0:
+				return i + 1
+			case (h1 & maskS) == 0:
+				return i + 2
+			case (h2 & maskS) == 0:
+				return i + 3
+			case (h3 & maskS) == 0:
+				return i + 4
+			case (h4 & maskS) == 0:
+				return i + 5
+			case (h5 & maskS) == 0:
+				return i + 6
+			case (h6 & maskS) == 0:
+				return i + 7
+			default:
+				return i + 8
+			}
+		}
+		h = h7
+	}
+	for ; i >= 0 && i <= len(s1)-4; i += 4 {
+		u := binary.LittleEndian.Uint32(s1[i:])
+		g0 := gt[byte(u)]
+		g1 := gt[byte(u>>8)]
+		g2 := gt[byte(u>>16)]
+		g3 := gt[byte(u>>24)]
+		p01 := (g0 << 1) + g1
+		p23 := (g2 << 1) + g3
+		h0 := (h << 1) + g0
+		h1 := (h << 2) + p01
+		h2 := (h1 << 1) + g2
+		h3 := (h << 4) + (p01 << 2) + p23
+		if (h0&maskS) == 0 || (h1&maskS) == 0 || (h2&maskS) == 0 || (h3&maskS) == 0 {
+			if (h0 & maskS) == 0 {
+				return i + 1
+			}
+			if (h1 & maskS) == 0 {
+				return i + 2
+			}
+			if (h2 & maskS) == 0 {
+				return i + 3
+			}
+			return i + 4
+		}
+		h = h3
+	}
+	for ; i >= 0 && i < len(s1); i++ {
+		h = (h << 1) + gt[s1[i]]
+		if (h & maskS) == 0 {
+			return i + 1
+		}
+	}
+
+	s2 := data[:limit]
+	for ; i >= 0 && i <= len(s2)-8; i += 8 {
+		u := binary.LittleEndian.Uint64(s2[i:])
+		g0 := gt[byte(u)]
+		g1 := gt[byte(u>>8)]
+		g2 := gt[byte(u>>16)]
+		g3 := gt[byte(u>>24)]
+		g4 := gt[byte(u>>32)]
+		g5 := gt[byte(u>>40)]
+		g6 := gt[byte(u>>48)]
+		g7 := gt[byte(u>>56)]
+		p01 := (g0 << 1) + g1
+		p23 := (g2 << 1) + g3
+		p45 := (g4 << 1) + g5
+		p67 := (g6 << 1) + g7
+		p03 := (p01 << 2) + p23
+		p47 := (p45 << 2) + p67
+		h0 := (h << 1) + g0
+		h1 := (h << 2) + p01
+		h2 := (h1 << 1) + g2
+		h3 := (h << 4) + p03
+		h4 := (h3 << 1) + g4
+		h5 := (h3 << 2) + p45
+		h6 := (h5 << 1) + g6
+		h7 := (h << 8) + (p03 << 4) + p47
+		if (h0&maskL) == 0 || (h1&maskL) == 0 || (h2&maskL) == 0 || (h3&maskL) == 0 ||
+			(h4&maskL) == 0 || (h5&maskL) == 0 || (h6&maskL) == 0 || (h7&maskL) == 0 {
+			switch {
+			case (h0 & maskL) == 0:
+				return i + 1
+			case (h1 & maskL) == 0:
+				return i + 2
+			case (h2 & maskL) == 0:
+				return i + 3
+			case (h3 & maskL) == 0:
+				return i + 4
+			case (h4 & maskL) == 0:
+				return i + 5
+			case (h5 & maskL) == 0:
+				return i + 6
+			case (h6 & maskL) == 0:
+				return i + 7
+			default:
+				return i + 8
+			}
+		}
+		h = h7
+	}
+	for ; i >= 0 && i <= len(s2)-4; i += 4 {
+		u := binary.LittleEndian.Uint32(s2[i:])
+		g0 := gt[byte(u)]
+		g1 := gt[byte(u>>8)]
+		g2 := gt[byte(u>>16)]
+		g3 := gt[byte(u>>24)]
+		p01 := (g0 << 1) + g1
+		p23 := (g2 << 1) + g3
+		h0 := (h << 1) + g0
+		h1 := (h << 2) + p01
+		h2 := (h1 << 1) + g2
+		h3 := (h << 4) + (p01 << 2) + p23
+		if (h0&maskL) == 0 || (h1&maskL) == 0 || (h2&maskL) == 0 || (h3&maskL) == 0 {
+			if (h0 & maskL) == 0 {
+				return i + 1
+			}
+			if (h1 & maskL) == 0 {
+				return i + 2
+			}
+			if (h2 & maskL) == 0 {
+				return i + 3
+			}
+			return i + 4
+		}
+		h = h3
+	}
+	for ; i >= 0 && i < len(s2); i++ {
+		h = (h << 1) + gt[s2[i]]
+		if (h & maskL) == 0 {
+			return i + 1
+		}
+	}
+	return limit
+}
+
 func splitFastCDC(data []byte, targetBits uint) []cdcSpan {
 	n := len(data)
 	if n == 0 {
@@ -331,7 +747,6 @@ func splitFastCDC(data []byte, targetBits uint) []cdcSpan {
 
 	maskS := ((uint64(1) << (targetBits + 1)) - 1) << (64 - (targetBits + 1))
 	maskL := ((uint64(1) << (targetBits - 1)) - 1) << (64 - (targetBits - 1))
-	gt := &cdcGear
 
 	out := make([]cdcSpan, 0, n/avg+4)
 	pos := 0
@@ -342,34 +757,140 @@ func splitFastCDC(data []byte, targetBits uint) []cdcSpan {
 			break
 		}
 		limit := min(n, pos+maxC)
-		normPivot := min(limit, pos+avg)
-		var h uint64
-		warm := max(pos, pos+minC-32)
-		for i := warm; i < pos+minC; i++ {
-			h = (h << 1) + gt[data[i]]
-		}
-		cut := limit
-		i := pos + minC
-		for ; i < normPivot; i++ {
-			h = (h << 1) + gt[data[i]]
-			if (h & maskS) == 0 {
-				cut = i + 1
-				break
-			}
-		}
-		if cut == limit {
-			for ; i < limit; i++ {
-				h = (h << 1) + gt[data[i]]
-				if (h & maskL) == 0 {
-					cut = i + 1
-					break
-				}
-			}
-		}
+		cut := findFastCDCCut(data, pos, minC, avg, limit, maskS, maskL)
 		out = append(out, cdcSpan{off: pos, len: cut - pos, digest: digest128(data[pos:cut])})
 		pos = cut
 	}
 	return out
+}
+
+// streamFastCDCFile chunks relPath inside root with bit-identical cut points to splitFastCDC
+// using a pooled sliding buffer without loading the entire file into memory.
+func streamFastCDCFile(root *os.Root, relPath string, expectedSize uint64, targetBits uint, fn func(off, length int, dg [16]byte)) error {
+	if expectedSize == 0 {
+		return nil
+	}
+	f, err := root.Open(filepath.FromSlash(relPath))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	avg := 1 << targetBits
+	minC := max(256, avg>>2)
+	maxC := avg << 2
+	maskS := ((uint64(1) << (targetBits + 1)) - 1) << (64 - (targetBits + 1))
+	maskL := ((uint64(1) << (targetBits - 1)) - 1) << (64 - (targetBits - 1))
+
+	if expectedSize <= cdcScratchSize {
+		pooled := cdcStreamPool.Get().(*[cdcScratchSize]byte)
+		defer cdcStreamPool.Put(pooled)
+		data := pooled[:int(expectedSize)]
+		if _, err := io.ReadFull(f, data); err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				return ErrBaseMismatch
+			}
+			return err
+		}
+		n := len(data)
+		if n <= minC {
+			fn(0, n, digest128(data))
+			return nil
+		}
+		pos := 0
+		for pos < n {
+			rem := n - pos
+			if rem <= minC {
+				fn(pos, rem, digest128(data[pos:]))
+				break
+			}
+			limit := min(n, pos+maxC)
+			cut := findFastCDCCut(data, pos, minC, avg, limit, maskS, maskL)
+			fn(pos, cut-pos, digest128(data[pos:cut]))
+			pos = cut
+		}
+		return nil
+	}
+
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() || st.Size() != int64(expectedSize) {
+		return ErrBaseMismatch
+	}
+
+	var buf []byte
+	if maxC <= cdcScratchSize/2 {
+		pooled := cdcStreamPool.Get().(*[cdcScratchSize]byte)
+		defer cdcStreamPool.Put(pooled)
+		buf = pooled[:]
+	} else {
+		buf = make([]byte, maxC*2)
+	}
+
+	valid := 0
+	baseOff := 0
+	var totalRead uint64
+	eof := false
+
+	for {
+		for valid < len(buf) && !eof {
+			n, rErr := f.Read(buf[valid:])
+			if n > 0 {
+				valid += n
+				totalRead += uint64(n)
+				if totalRead > expectedSize {
+					return ErrBaseMismatch
+				}
+			}
+			if rErr == io.EOF {
+				eof = true
+				break
+			}
+			if rErr != nil {
+				return rErr
+			}
+			if valid >= maxC {
+				break
+			}
+		}
+		if eof && totalRead != expectedSize {
+			return ErrBaseMismatch
+		}
+		if valid == 0 {
+			break
+		}
+
+		pos := 0
+		for pos < valid {
+			rem := valid - pos
+			if !eof && rem < maxC {
+				break
+			}
+			if rem <= minC {
+				fn(baseOff+pos, rem, digest128(buf[pos:valid]))
+				pos = valid
+				break
+			}
+			limit := min(valid, pos+maxC)
+			cut := findFastCDCCut(buf, pos, minC, avg, limit, maskS, maskL)
+			fn(baseOff+pos, cut-pos, digest128(buf[pos:cut]))
+			pos = cut
+		}
+		if pos == valid {
+			baseOff += valid
+			valid = 0
+			if eof {
+				break
+			}
+		} else if pos > 0 {
+			copy(buf, buf[pos:valid])
+			baseOff += pos
+			valid -= pos
+		}
+	}
+	return nil
 }
 
 func targetCDCBitsForSize(sz uint64) uint {
@@ -393,33 +914,118 @@ func randomTempName(dirSlash string) string {
 	return dirSlash + "/" + name
 }
 
-// writeFileInRoot atomically writes data to slash-separated relPath inside root via an O_EXCL
-// sibling temporary file + Rename, preventing intra-root symlink following, ETXTBSY, and 0444 EACCES.
-func writeFileInRoot(root *os.Root, relPath string, data []byte, mode fs.FileMode, modUnix int64) error {
-	dir := path.Dir(relPath)
-	if dir != "." && dir != "" {
-		if err := mkdirAllInRoot(root, dir); err != nil {
-			return err
+// prepareDirsInRoot creates and Lstat-verifies all unique directory components in dirs once,
+// ensuring every component is a real writable directory (never a regular file or symlink).
+func prepareDirsInRoot(root *os.Root, dirs []string) error {
+	if len(dirs) == 0 {
+		return nil
+	}
+	verified := make(map[string]struct{}, len(dirs)*2)
+	for _, relDir := range dirs {
+		if relDir == "" || relDir == "." {
+			continue
+		}
+		if _, ok := verified[relDir]; ok {
+			continue
+		}
+		cur := ""
+		for rem := relDir; rem != ""; {
+			var pt string
+			if idx := strings.IndexByte(rem, '/'); idx >= 0 {
+				pt = rem[:idx]
+				rem = rem[idx+1:]
+			} else {
+				pt = rem
+				rem = ""
+			}
+			if pt == "" || pt == "." {
+				continue
+			}
+			if cur == "" {
+				cur = pt
+			} else {
+				cur = cur + "/" + pt
+			}
+			if _, ok := verified[cur]; ok {
+				continue
+			}
+			nativeCur := filepath.FromSlash(cur)
+			if err := root.Mkdir(nativeCur, 0o755); err != nil {
+				st, sErr := root.Lstat(nativeCur)
+				if sErr != nil || !st.IsDir() {
+					return err
+				}
+				if (st.Mode().Perm() & 0o700) != 0o700 {
+					_ = root.Chmod(nativeCur, 0o755)
+				}
+			}
+			verified[cur] = struct{}{}
 		}
 	}
-	// Ensure parent directory is writable if an earlier run left it 0o555.
-	if dir != "." && dir != "" {
-		_ = root.Chmod(filepath.FromSlash(dir), 0o755)
-	}
+	return nil
+}
 
+// writeFileInPreparedDir writes data to relPath assuming parent directory dirSlash has already
+// been created and Lstat-verified via prepareDirsInRoot. It uses a single-syscall O_CREATE|O_EXCL
+// fast path for brand-new files (which never follows terminal symlinks), falling back to an atomic
+// sibling temp file + Rename only when the target path already exists.
+func writeFileInPreparedDir(root *os.Root, dirSlash, relPath string, data []byte, mode fs.FileMode, modUnix int64) error {
 	perm := mode.Perm()
 	if perm == 0 {
 		perm = 0o644
 	}
-	tmpSlash := randomTempName(dir)
-	tmpNative := filepath.FromSlash(tmpSlash)
 	dstNative := filepath.FromSlash(relPath)
 
-	f, err := root.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	f, err := root.OpenFile(dstNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil && os.IsPermission(err) && dirSlash != "." && dirSlash != "" {
+		_ = root.Chmod(filepath.FromSlash(dirSlash), 0o755)
+		f, err = root.OpenFile(dstNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	}
+	if err == nil {
+		var wErr error
+		if len(data) > 0 {
+			_, wErr = f.Write(data)
+		}
+		if wErr == nil {
+			if f.Chmod(perm) != nil {
+				_ = root.Chmod(dstNative, perm)
+			}
+		}
+		cErr := f.Close()
+		if wErr != nil || cErr != nil {
+			_ = root.Remove(dstNative)
+			if wErr != nil {
+				return wErr
+			}
+			return cErr
+		}
+		mt := time.Unix(modUnix, 0).UTC()
+		_ = root.Chtimes(dstNative, mt, mt)
+		return nil
+	}
+	if !os.IsExist(err) {
+		return err
+	}
+
+	tmpSlash := randomTempName(dirSlash)
+	tmpNative := filepath.FromSlash(tmpSlash)
+	f, err = root.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil && os.IsPermission(err) && dirSlash != "." && dirSlash != "" {
+		_ = root.Chmod(filepath.FromSlash(dirSlash), 0o755)
+		f, err = root.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	}
 	if err != nil {
 		return err
 	}
-	_, wErr := f.Write(data)
+	var wErr error
+	if len(data) > 0 {
+		_, wErr = f.Write(data)
+	}
+	if wErr == nil {
+		if f.Chmod(perm) != nil {
+			_ = root.Chmod(tmpNative, perm)
+		}
+	}
 	cErr := f.Close()
 	if wErr != nil || cErr != nil {
 		_ = root.Remove(tmpNative)
@@ -428,15 +1034,82 @@ func writeFileInRoot(root *os.Root, relPath string, data []byte, mode fs.FileMod
 		}
 		return cErr
 	}
-	_ = root.Chmod(tmpNative, perm)
 	mt := time.Unix(modUnix, 0).UTC()
 	_ = root.Chtimes(tmpNative, mt, mt)
 
 	if err := root.Rename(tmpNative, dstNative); err != nil {
+		if st, sErr := root.Lstat(dstNative); sErr == nil && st.Mode().IsRegular() {
+			_ = root.Chmod(dstNative, 0o644)
+			if err2 := root.Rename(tmpNative, dstNative); err2 == nil {
+				return nil
+			}
+		}
 		_ = root.Remove(tmpNative)
 		return err
 	}
 	return nil
+}
+
+// copyFileInPreparedDir copies srcRel (of exact expectedSize) from srcRoot to dstRel in dstRoot
+// using pooled buffers without retaining file bytes on the heap, returning the source CRC-32C.
+func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64, dstRoot *os.Root, dirSlash, dstRel string, mode fs.FileMode, modUnix int64, maxMem int64, activeBytes *atomic.Int64) (uint32, error) {
+	if expectedSize == 0 {
+		return 0, writeFileInPreparedDir(dstRoot, dirSlash, dstRel, nil, mode, modUnix)
+	}
+	if expectedSize <= scanScratchSize {
+		scratch := scanBufPool.Get().(*[scanScratchSize]byte)
+		defer scanBufPool.Put(scratch)
+		f, err := srcRoot.Open(filepath.FromSlash(srcRel))
+		if err != nil {
+			return 0, err
+		}
+		st, sErr := f.Stat()
+		if sErr != nil {
+			_ = f.Close()
+			return 0, sErr
+		}
+		if !st.Mode().IsRegular() || st.Size() != int64(expectedSize) {
+			_ = f.Close()
+			return 0, ErrBaseMismatch
+		}
+		buf := scratch[:int(expectedSize)]
+		_, rErr := io.ReadFull(f, buf)
+		_ = f.Close()
+		if rErr != nil {
+			if rErr == io.EOF || rErr == io.ErrUnexpectedEOF {
+				return 0, ErrBaseMismatch
+			}
+			return 0, rErr
+		}
+		crc := crc32c(buf)
+		return crc, writeFileInPreparedDir(dstRoot, dirSlash, dstRel, buf, mode, modUnix)
+	}
+
+	if activeBytes != nil {
+		if activeBytes.Add(int64(expectedSize)) > maxMem {
+			activeBytes.Add(-int64(expectedSize))
+			return 0, ErrLimitExceeded
+		}
+		defer activeBytes.Add(-int64(expectedSize))
+	}
+	buf, err := readFileInRoot(srcRoot, srcRel, expectedSize)
+	if err != nil {
+		return 0, err
+	}
+	crc := crc32c(buf)
+	return crc, writeFileInPreparedDir(dstRoot, dirSlash, dstRel, buf, mode, modUnix)
+}
+
+// writeFileInRoot atomically writes data to slash-separated relPath inside root via O_EXCL
+// fast path or sibling temporary file + Rename, preventing intra-root symlink following.
+func writeFileInRoot(root *os.Root, relPath string, data []byte, mode fs.FileMode, modUnix int64) error {
+	dir := path.Dir(relPath)
+	if dir != "." && dir != "" {
+		if err := mkdirAllInRoot(root, dir); err != nil {
+			return err
+		}
+	}
+	return writeFileInPreparedDir(root, dir, relPath, data, mode, modUnix)
 }
 
 // mkdirAllInRoot creates slash-separated relDir and all parents inside root, verifying via Lstat
@@ -459,16 +1132,40 @@ func mkdirAllInRoot(root *os.Root, relDir string) error {
 			if sErr != nil || !st.IsDir() {
 				return err
 			}
+			if (st.Mode().Perm() & 0o700) != 0o700 {
+				_ = root.Chmod(nativeCur, 0o755)
+			}
 		}
 	}
 	return nil
 }
 
-// pruneDestinationRoot removes extraneous entries (including symlinks) and entries whose
-// file-vs-directory type changed before writing new entries when WithDelete(true) is active.
-// If deleteExtraneous is false, it still removes any existing non-directory obstructing a target directory
-// or existing symlink at a target file path is handled atomically by Rename.
-func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map[string]bool, deleteExtraneous bool) error {
+func buildKeepDirs(wantDirs, wantFiles map[string]bool) map[string]bool {
+	keep := make(map[string]bool, len(wantDirs)+len(wantFiles)/2+4)
+	addAncestors := func(p string) {
+		for idx := 0; ; {
+			slash := strings.IndexByte(p[idx:], '/')
+			if slash < 0 {
+				break
+			}
+			keep[p[:idx+slash]] = true
+			idx += slash + 1
+		}
+	}
+	for d := range wantDirs {
+		keep[d] = true
+		addAncestors(d)
+	}
+	for f := range wantFiles {
+		addAncestors(f)
+	}
+	return keep
+}
+
+// clearTypeConflictsInRoot removes existing non-directories obstructing target directories (and
+// directories obstructing target files) before creating target directories.
+func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles map[string]bool, deleteExtraneous bool) error {
+	keepDirs := buildKeepDirs(wantDirs, wantFiles)
 	type diskItem struct {
 		rel   string
 		isDir bool
@@ -487,9 +1184,73 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 	if err != nil {
 		return err
 	}
-	// Make directories writable before pruning children, then delete bottom-up!
+	hasFileConflict := func(rel string) bool {
+		if wantFiles[rel] {
+			return true
+		}
+		for idx := 0; ; {
+			slash := strings.IndexByte(rel[idx:], '/')
+			if slash < 0 {
+				return false
+			}
+			if wantFiles[rel[:idx+slash]] {
+				return true
+			}
+			idx += slash + 1
+		}
+	}
 	for i := range items {
-		if items[i].isDir && deleteExtraneous && !wantDirs[items[i].rel] {
+		if items[i].isDir && deleteExtraneous && hasFileConflict(items[i].rel) {
+			_ = root.Chmod(filepath.FromSlash(items[i].rel), 0o755)
+		}
+	}
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		shouldRemove := false
+		if !it.isDir && keepDirs[it.rel] {
+			shouldRemove = true
+		} else if !it.isDir && deleteExtraneous && hasFileConflict(it.rel) && !wantFiles[it.rel] {
+			shouldRemove = true
+		} else if it.isDir && hasFileConflict(it.rel) {
+			shouldRemove = true
+		}
+		if shouldRemove {
+			parent := path.Dir(it.rel)
+			if parent != "." && parent != "" {
+				_ = root.Chmod(filepath.FromSlash(parent), 0o755)
+			}
+			if err := root.Remove(filepath.FromSlash(it.rel)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// pruneDestinationRoot removes extraneous entries (including symlinks) when WithDelete(true) is
+// active, and clears file-vs-directory type obstructions.
+func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map[string]bool, deleteExtraneous bool) error {
+	keepDirs := buildKeepDirs(wantDirs, wantFiles)
+	type diskItem struct {
+		rel   string
+		isDir bool
+	}
+	var items []diskItem
+	err := fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if rel == "." || rel == HTTPManifestName {
+			return nil
+		}
+		items = append(items, diskItem{rel: rel, isDir: d.IsDir()})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		if items[i].isDir && deleteExtraneous && !keepDirs[items[i].rel] {
 			_ = root.Chmod(filepath.FromSlash(items[i].rel), 0o755)
 		}
 	}
@@ -497,14 +1258,15 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 		it := items[i]
 		shouldRemove := false
 		if deleteExtraneous {
-			if it.isDir && !wantDirs[it.rel] {
+			if it.isDir && !keepDirs[it.rel] {
 				shouldRemove = true
 			} else if !it.isDir && !wantFiles[it.rel] {
 				shouldRemove = true
 			}
 		} else {
-			// Even without --delete, if an existing file/symlink blocks a target directory (or empty dir blocks a target file), clear type conflicts if safe.
-			if !it.isDir && wantDirs[it.rel] {
+			if !it.isDir && keepDirs[it.rel] {
+				shouldRemove = true
+			} else if it.isDir && wantFiles[it.rel] {
 				shouldRemove = true
 			}
 		}
@@ -513,7 +1275,9 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 			if parent != "." && parent != "" {
 				_ = root.Chmod(filepath.FromSlash(parent), 0o755)
 			}
-			_ = root.Remove(filepath.FromSlash(it.rel))
+			if err := root.Remove(filepath.FromSlash(it.rel)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
 		}
 	}
 	return nil

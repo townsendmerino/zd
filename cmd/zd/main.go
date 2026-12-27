@@ -3,17 +3,22 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"math"
+	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/townsendmerino/zd"
@@ -75,7 +80,7 @@ func readFileFast(path string, maxMem int64) ([]byte, func(), error) {
 	return data, func() {}, nil
 }
 
-func writeFileAtomic(dstPath string, data []byte, perm os.FileMode) error {
+func writeFileAtomic(dstPath string, data []byte, perm os.FileMode, preservePerm bool) error {
 	dir := filepath.Dir(dstPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -83,11 +88,20 @@ func writeFileAtomic(dstPath string, data []byte, perm os.FileMode) error {
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
 	tmp := filepath.Join(dir, ".zd."+hex.EncodeToString(rnd[:])+".tmp")
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	openPerm := os.FileMode(0o666)
+	if preservePerm {
+		openPerm = perm
+	}
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, openPerm)
 	if err != nil {
 		return err
 	}
 	_, wErr := f.Write(data)
+	if wErr == nil && preservePerm {
+		if f.Chmod(perm) != nil {
+			_ = os.Chmod(tmp, perm)
+		}
+	}
 	cErr := f.Close()
 	if wErr != nil || cErr != nil {
 		_ = os.Remove(tmp)
@@ -97,10 +111,77 @@ func writeFileAtomic(dstPath string, data []byte, perm os.FileMode) error {
 		return cErr
 	}
 	if err := os.Rename(tmp, dstPath); err != nil {
+		if st, sErr := os.Lstat(dstPath); sErr == nil && st.Mode().IsRegular() {
+			_ = os.Chmod(dstPath, 0o644)
+			if err2 := os.Rename(tmp, dstPath); err2 == nil {
+				return nil
+			}
+		}
 		_ = os.Remove(tmp)
 		return err
 	}
 	return nil
+}
+
+func isValueFlag(arg string) bool {
+	switch arg {
+	case "-j", "--j", "-e", "--e", "-remote-path", "--remote-path", "-max-memory-mb", "--max-memory-mb":
+		return true
+	default:
+		return false
+	}
+}
+
+// hoistFlags reorders CLI arguments so flags placed after positional paths are still parsed
+// by Go's flag.FlagSet while preserving "--" end-of-flags semantics.
+func hoistFlags(rawArgs []string) (hoisted []string, hadDashDash bool) {
+	var flagArgs, posArgs []string
+	for i := 0; i < len(rawArgs); i++ {
+		a := rawArgs[i]
+		if a == "--" {
+			hadDashDash = true
+			posArgs = append(posArgs, rawArgs[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flagArgs = append(flagArgs, a)
+			if !strings.Contains(a, "=") && isValueFlag(a) && i+1 < len(rawArgs) {
+				i++
+				flagArgs = append(flagArgs, rawArgs[i])
+			}
+		} else {
+			posArgs = append(posArgs, a)
+		}
+	}
+	out := make([]string, 0, len(flagArgs)+1+len(posArgs))
+	out = append(out, flagArgs...)
+	if hadDashDash {
+		out = append(out, "--")
+	}
+	out = append(out, posArgs...)
+	return out, hadDashDash
+}
+
+func resolveLevelFlags(fast, def, best bool) int {
+	cnt := 0
+	lvl := zd.LevelDefault
+	if fast {
+		cnt++
+		lvl = zd.LevelFast
+	}
+	if def {
+		cnt++
+		lvl = zd.LevelDefault
+	}
+	if best {
+		cnt++
+		lvl = zd.LevelBest
+	}
+	if cnt > 1 {
+		fmt.Fprintln(os.Stderr, "zd: specify at most one of -1, -2, or -3")
+		os.Exit(2)
+	}
+	return lvl
 }
 
 func main() {
@@ -109,8 +190,11 @@ func main() {
 		os.Exit(2)
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	if os.Args[1] == "--server" {
-		runServerMode(os.Args[2:])
+		runServerMode(ctx, os.Args[2:])
 		return
 	}
 
@@ -125,6 +209,7 @@ func main() {
 	}
 
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	fs.Usage = usage
 	fast := fs.Bool("1", false, "Fast level (-1)")
 	def := fs.Bool("2", false, "Default level (-2)")
 	best := fs.Bool("3", false, "Best level (-3)")
@@ -134,24 +219,14 @@ func main() {
 	remoteBin := fs.String("remote-path", "zd", "Remote zd binary path for SSH endpoints")
 	maxMemMB := fs.Int64("max-memory-mb", 2048, "Maximum memory budget in MiB")
 	quiet := fs.Bool("q", false, "Quiet output")
-	_ = fs.Parse(os.Args[2:])
 
-	level := zd.LevelDefault
-	if *fast {
-		level = zd.LevelFast
-	}
-	if *def {
-		level = zd.LevelDefault
-	}
-	if *best {
-		level = zd.LevelBest
-	}
+	normArgs, hadDashDash := hoistFlags(os.Args[2:])
+	_ = fs.Parse(normArgs)
+
+	level := resolveLevelFlags(*fast, *def, *best)
 	maxMem := clampMaxMemoryMB(*maxMemMB)
 	if os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(50)
-	}
-	if os.Getenv("GOMEMLIMIT") == "" && maxMem > 0 && maxMem < math.MaxInt64/2 {
-		debug.SetMemoryLimit(maxMem)
 	}
 	opts := []zd.Option{
 		zd.WithLevel(level),
@@ -160,6 +235,7 @@ func main() {
 		zd.WithMaxMemory(maxMem),
 		zd.WithRemoteShell(*rsh),
 		zd.WithRemoteBinary(*remoteBin),
+		zd.WithContext(ctx),
 	}
 	args := fs.Args()
 	t0 := time.Now()
@@ -171,19 +247,19 @@ func main() {
 			os.Exit(2)
 		}
 		oldB, cleanOld, err := readFileFast(args[0], maxMem)
-		must(err)
+		must(ctx, err)
 		newB, cleanNew, err := readFileFast(args[1], maxMem)
 		if err != nil {
 			cleanOld()
-			must(err)
+			must(ctx, err)
 		}
 		oldLen, newLen := len(oldB), len(newB)
 		patch, err := zd.Diff(nil, oldB, newB, opts...)
 		// Unmap inputs before writing output so in-place output paths work cleanly on Windows & Unix.
 		cleanNew()
 		cleanOld()
-		must(err)
-		must(writeFileAtomic(args[2], patch, 0o644))
+		must(ctx, err)
+		must(ctx, writeFileAtomic(args[2], patch, 0o666, false))
 		if !*quiet {
 			fmt.Fprintf(os.Stderr, "diff: %d -> %d bytes, patch=%d bytes (%.2f%%) in %v\n",
 				oldLen, newLen, len(patch), float64(len(patch))*100/float64(max(1, newLen)), time.Since(t0))
@@ -195,21 +271,23 @@ func main() {
 			os.Exit(2)
 		}
 		perm := os.FileMode(0o644)
+		preservePerm := false
 		if st, err := os.Stat(args[0]); err == nil {
 			perm = st.Mode().Perm()
+			preservePerm = true
 		}
 		oldB, cleanOld, err := readFileFast(args[0], maxMem)
-		must(err)
+		must(ctx, err)
 		patchB, cleanPatch, err := readFileFast(args[1], maxMem)
 		if err != nil {
 			cleanOld()
-			must(err)
+			must(ctx, err)
 		}
 		out, err := zd.Patch(nil, oldB, patchB, opts...)
 		cleanPatch()
 		cleanOld()
-		must(err)
-		must(writeFileAtomic(args[2], out, perm))
+		must(ctx, err)
+		must(ctx, writeFileAtomic(args[2], out, perm, preservePerm))
 		if !*quiet {
 			fmt.Fprintf(os.Stderr, "patch: restored %d bytes in %v\n", len(out), time.Since(t0))
 		}
@@ -220,8 +298,8 @@ func main() {
 			os.Exit(2)
 		}
 		patch, err := zd.DiffDir(args[0], args[1], opts...)
-		must(err)
-		must(writeFileAtomic(args[2], patch, 0o644))
+		must(ctx, err)
+		must(ctx, writeFileAtomic(args[2], patch, 0o666, false))
 		if !*quiet {
 			fmt.Fprintf(os.Stderr, "dir-diff: patch=%d bytes in %v\n", len(patch), time.Since(t0))
 		}
@@ -232,10 +310,10 @@ func main() {
 			os.Exit(2)
 		}
 		patchB, cleanPatch, err := readFileFast(args[1], maxMem)
-		must(err)
+		must(ctx, err)
 		err = zd.PatchDir(args[0], args[2], patchB, opts...)
 		cleanPatch()
-		must(err)
+		must(ctx, err)
 		if !*quiet {
 			fmt.Fprintf(os.Stderr, "dir-patch: restored %s in %v\n", args[2], time.Since(t0))
 		}
@@ -245,17 +323,21 @@ func main() {
 			usage()
 			os.Exit(2)
 		}
+		if len(args) == 2 && !hadDashDash && strings.HasPrefix(args[1], "-") {
+			fmt.Fprintf(os.Stderr, "zd http-index: output path %q begins with '-' (pass '--' before paths or use './%s')\n", args[1], args[1])
+			os.Exit(2)
+		}
 		target := args[0]
 		info, err := os.Stat(target)
-		must(err)
+		must(ctx, err)
 		if info.IsDir() {
 			outPath := filepath.Join(target, zd.HTTPManifestName)
 			if len(args) == 2 {
 				outPath = args[1]
 			}
 			idxBytes, err := zd.BuildHTTPDirIndex(target, opts...)
-			must(err)
-			must(writeFileAtomic(outPath, idxBytes, 0o644))
+			must(ctx, err)
+			must(ctx, writeFileAtomic(outPath, idxBytes, 0o666, false))
 			if !*quiet {
 				fmt.Fprintf(os.Stderr, "http-index: wrote directory manifest %s (%d bytes) in %v\n", outPath, len(idxBytes), time.Since(t0))
 			}
@@ -265,11 +347,11 @@ func main() {
 				outPath = args[1]
 			}
 			data, cleanData, err := readFileFast(target, maxMem)
-			must(err)
+			must(ctx, err)
 			idxBytes, err := zd.BuildHTTPFileIndex(data, opts...)
 			cleanData()
-			must(err)
-			must(writeFileAtomic(outPath, idxBytes, 0o644))
+			must(ctx, err)
+			must(ctx, writeFileAtomic(outPath, idxBytes, 0o666, false))
 			if !*quiet {
 				fmt.Fprintf(os.Stderr, "http-index: wrote file index %s (%d bytes) in %v\n", outPath, len(idxBytes), time.Since(t0))
 			}
@@ -281,13 +363,18 @@ func main() {
 			os.Exit(2)
 		}
 		srcEP, err := zd.ParseEndpoint(args[0])
-		must(err)
+		must(ctx, err)
 		dstEP, err := zd.ParseEndpoint(args[1])
-		must(err)
+		must(ctx, err)
 
 		switch {
 		case srcEP.Kind == zd.EndpointHTTP && dstEP.Kind == zd.EndpointLocal:
 			isDirSync := strings.HasSuffix(srcEP.Path, "/")
+			if !isDirSync {
+				if u, uErr := url.Parse(srcEP.Path); uErr == nil && strings.HasSuffix(u.Path, "/") {
+					isDirSync = true
+				}
+			}
 			if !isDirSync {
 				if st, err := os.Stat(dstEP.Path); err == nil && st.IsDir() {
 					isDirSync = true
@@ -295,7 +382,7 @@ func main() {
 			}
 			if isDirSync {
 				hst, err := zd.SyncHTTPDir(srcEP.Path, dstEP.Path, opts...)
-				must(err)
+				must(ctx, err)
 				if !*quiet {
 					fmt.Fprintf(os.Stderr, "http-sync dir: http=%d B (idx=%d range=%d reqs=%d) reused_local=%d B unchanged=%d cloned=%d patched=%d dl=%d in %v\n",
 						hst.TotalHTTPBytes, hst.IndexBytes, hst.RangeBytes, hst.RangeRequests, hst.LocalReusedBytes,
@@ -303,7 +390,7 @@ func main() {
 				}
 			} else {
 				hst, err := zd.SyncHTTPFile(srcEP.Path, dstEP.Path, opts...)
-				must(err)
+				must(ctx, err)
 				if !*quiet {
 					fmt.Fprintf(os.Stderr, "http-sync file: http=%d B (idx=%d range=%d reqs=%d) reused_local=%d B in %v\n",
 						hst.TotalHTTPBytes, hst.IndexBytes, hst.RangeBytes, hst.RangeRequests, hst.LocalReusedBytes, time.Since(t0))
@@ -312,15 +399,15 @@ func main() {
 
 		case srcEP.Kind == zd.EndpointSSH || dstEP.Kind == zd.EndpointSSH:
 			st, err := zd.SyncSSH(args[0], args[1], opts...)
-			must(err)
+			must(ctx, err)
 			if !*quiet {
-				fmt.Fprintf(os.Stderr, "ssh-sync: wire=%d B (tx=%d rx=%d) in %v\n",
-					st.TotalWireBytes, st.TxBytes, st.RxBytes, time.Since(t0))
+				fmt.Fprintf(os.Stderr, "ssh-sync: wire=%d B (tx=%d rx=%d) unchanged=%d cloned=%d patched=%d new=%d in %v\n",
+					st.TotalWireBytes, st.TxBytes, st.RxBytes, st.FilesUnchanged, st.FilesCloned, st.FilesPatched, st.FilesNew, time.Since(t0))
 			}
 
 		default:
 			st, err := zd.SyncWire(srcEP.Path, dstEP.Path, opts...)
-			must(err)
+			must(ctx, err)
 			if !*quiet {
 				fmt.Fprintf(os.Stderr, "sync: wire=%d B (tx=%d rx=%d) unchanged=%d cloned=%d patched=%d new=%d in %v\n",
 					st.TotalWireBytes, st.TxBytes, st.RxBytes, st.FilesUnchanged, st.FilesCloned, st.FilesPatched, st.FilesNew, time.Since(t0))
@@ -333,7 +420,7 @@ func main() {
 	}
 }
 
-func runServerMode(args []string) {
+func runServerMode(ctx context.Context, args []string) {
 	fs := flag.NewFlagSet("server", flag.ExitOnError)
 	isRecv := fs.Bool("receiver", false, "Run receiver endpoint")
 	isSend := fs.Bool("sender", false, "Run sender endpoint")
@@ -341,33 +428,35 @@ func runServerMode(args []string) {
 	def := fs.Bool("2", false, "Default")
 	best := fs.Bool("3", false, "Best")
 	del := fs.Bool("delete", false, "Delete extraneous destination files")
-	_ = fs.Parse(args)
+	maxMemMB := fs.Int64("max-memory-mb", 2048, "Maximum memory budget in MiB")
+	normArgs, _ := hoistFlags(args)
+	_ = fs.Parse(normArgs)
 
 	rem := fs.Args()
 	if len(rem) != 1 || (*isRecv == *isSend) {
 		fmt.Fprintln(os.Stderr, "zd --server: invalid server arguments")
 		os.Exit(2)
 	}
-	level := zd.LevelDefault
-	if *fast {
-		level = zd.LevelFast
+	level := resolveLevelFlags(*fast, *def, *best)
+	opts := []zd.Option{
+		zd.WithLevel(level),
+		zd.WithDelete(*del),
+		zd.WithMaxMemory(clampMaxMemoryMB(*maxMemMB)),
+		zd.WithContext(ctx),
 	}
-	if *def {
-		level = zd.LevelDefault
-	}
-	if *best {
-		level = zd.LevelBest
-	}
-	opts := []zd.Option{zd.WithLevel(level), zd.WithDelete(*del)}
 	if *isRecv {
-		must(zd.RunReceiver(rem[0], os.Stdin, os.Stdout, opts...))
+		must(ctx, zd.RunReceiver(rem[0], os.Stdin, os.Stdout, opts...))
 	} else {
-		must(zd.RunSender(rem[0], os.Stdin, os.Stdout, nil, opts...))
+		must(ctx, zd.RunSender(rem[0], os.Stdin, os.Stdout, nil, opts...))
 	}
 }
 
-func must(err error) {
+func must(ctx context.Context, err error) {
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			fmt.Fprintln(os.Stderr, "zd: interrupted")
+			os.Exit(130)
+		}
 		fmt.Fprintf(os.Stderr, "zd: %v\n", err)
 		os.Exit(1)
 	}
@@ -377,14 +466,23 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `zd %s — binary delta, solid directory patch, & remote sync (simd=%v)
 
 Usage:
-  zd diff       [-1|-2|-3] [-j N] <old_file> <new_file> <patch.zd>
-  zd patch      [-j N]            <old_file> <patch.zd> <out_file>
-  zd dir-diff   [-1|-2|-3] [-j N] <old_dir>  <new_dir>  <patch.zdd>
-  zd dir-patch  [-j N] [--delete] <old_dir>  <patch.zdd> <out_dir>
-  zd sync       [-1|-2|-3] [-j N] [--delete] [-e ssh] <src> <dst>
+  zd diff       [-1|-2|-3] [-j N] [--max-memory-mb M] [-q] <old_file> <new_file> <patch.zd>
+  zd patch      [-j N] [--max-memory-mb M] [-q]            <old_file> <patch.zd> <out_file>
+  zd dir-diff   [-1|-2|-3] [-j N] [--max-memory-mb M] [-q] <old_dir>  <new_dir>  <patch.zdd>
+  zd dir-patch  [-j N] [--delete] [--max-memory-mb M] [-q] <old_dir>  <patch.zdd> <out_dir>
+  zd sync       [-1|-2|-3] [-j N] [--delete] [-e rsh] [--remote-path bin] [--max-memory-mb M] [-q] <src> <dst>
                 (supports local paths, [user@]host:path over SSH, and http(s):// static Range sync)
-  zd http-index [-1|-2|-3] [-j N] <file_or_dir> [out_index]
-  zd version                      Print version, toolchain, and SIMD status
-  zd help                         Show this help text
+  zd http-index [-1|-2|-3] [-j N] [--max-memory-mb M] [-q] <file_or_dir> [out_index]
+  zd version                                               Print version, toolchain, and SIMD status
+  zd help                                                  Show this help text
+
+Flags:
+  -1, -2, -3           Compression & delta search level: Fast (-1), Default (-2), Best (-3)
+  -j N                 Worker goroutines (default: NumCPU)
+  --delete             Delete extraneous destination files/directories during dir-patch or sync
+  -e <rsh>             Remote shell command for SSH endpoints (default: "ssh")
+  --remote-path <bin>  Remote zd executable path for SSH endpoints (default: "zd")
+  --max-memory-mb <M>  Maximum single-buffer / tree payload budget in MiB (default: 2048)
+  -q                   Suppress progress summary on stderr
 `, resolvedVersion(), zd.SIMDEnabled())
 }

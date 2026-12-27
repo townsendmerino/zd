@@ -8,30 +8,38 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
+// ErrInvalidEndpoint indicates a malformed, empty, or shell-unsafe local, SSH, or HTTP endpoint specifier.
 var ErrInvalidEndpoint = errors.New("zd: invalid or unsafe remote endpoint")
 
+// EndpointKind classifies a parsed sync source or destination endpoint.
 type EndpointKind uint8
 
 const (
+	// EndpointLocal identifies a local filesystem path.
 	EndpointLocal EndpointKind = iota
+	// EndpointSSH identifies an OpenSSH remote directory endpoint ([user@]host:path).
 	EndpointSSH
+	// EndpointHTTP identifies an HTTP or HTTPS URL endpoint.
 	EndpointHTTP
 )
 
+// Endpoint holds a classified sync endpoint parsed by ParseEndpoint.
 type Endpoint struct {
 	Kind EndpointKind
 	Host string
 	Path string
 }
 
-// ParseEndpoint classifies spec as local path, SSH [user@]host:path (including bracketed IPv6
-// [user@][2001:db8::1]:path), or HTTP(S) URL.
+// ParseEndpoint classifies spec as a local path, an SSH [user@]host:path (including bracketed IPv6
+// [user@][2001:db8::1]:path; prefix local relative paths containing ':' with "./"), or an HTTP(S) URL.
 func ParseEndpoint(spec string) (Endpoint, error) {
 	if spec == "" || strings.ContainsRune(spec, 0) {
 		return Endpoint{}, ErrInvalidEndpoint
@@ -98,6 +106,11 @@ func unwrapIPv6Brackets(host string) string {
 func isSafeSSHHost(host string) bool {
 	if host == "" || strings.HasPrefix(host, "-") {
 		return false
+	}
+	if at := strings.IndexByte(host, '@'); at >= 0 {
+		if at == 0 || at == len(host)-1 || strings.HasPrefix(host[at+1:], "-") || strings.IndexByte(host[at+1:], '@') >= 0 {
+			return false
+		}
 	}
 	for _, r := range host {
 		if r <= 0x20 || r == 0x7F || r == '\'' || r == '"' || r == '`' || r == '$' || r == ';' || r == '&' || r == '|' {
@@ -207,8 +220,13 @@ func (b *boundedStderr) String() string {
 	return b.buf.String()
 }
 
+// SyncSSH synchronizes a directory tree between a local path and an OpenSSH remote endpoint
+// ([user@]host:path, push or pull) by invoking remote zd --server over ssh (or WithRemoteShell).
 func SyncSSH(srcSpec, dstSpec string, opts ...Option) (WireStats, error) {
 	cfg := applyOptions(opts)
+	if err := cfg.ctxErr(); err != nil {
+		return WireStats{}, err
+	}
 	srcEP, err := ParseEndpoint(srcSpec)
 	if err != nil {
 		return WireStats{}, err
@@ -246,6 +264,13 @@ func SyncSSH(srcSpec, dstSpec string, opts ...Option) (WireStats, error) {
 		remotePath = dstEP.Path
 		localDir = srcEP.Path
 		roleFlag = "--receiver"
+		stSrc, sErr := os.Stat(localDir)
+		if sErr != nil {
+			return WireStats{}, sErr
+		}
+		if !stSrc.IsDir() {
+			return WireStats{}, fmt.Errorf("zd: source %q is not a directory", localDir)
+		}
 	} else {
 		host = srcEP.Host
 		remotePath = srcEP.Path
@@ -266,6 +291,11 @@ func SyncSSH(srcSpec, dstSpec string, opts ...Option) (WireStats, error) {
 	if cfg.deleteDst {
 		remoteCmd.WriteString(" --delete")
 	}
+	if cfg.maxMemory != defaultMaxMemory {
+		mb := max(1, (cfg.maxMemory+(1<<20)-1)>>20)
+		remoteCmd.WriteString(" --max-memory-mb ")
+		remoteCmd.WriteString(strconv.FormatInt(mb, 10))
+	}
 	remoteCmd.WriteString(" -- ")
 	remoteCmd.WriteString(qPath)
 
@@ -278,6 +308,7 @@ func SyncSSH(srcSpec, dstSpec string, opts ...Option) (WireStats, error) {
 
 	fullArgs := append(append([]string{}, rshArgs[1:]...), "--", host, remoteCmd.String())
 	cmd := exec.CommandContext(subCtx, rshArgs[0], fullArgs...)
+	cmd.WaitDelay = 3 * time.Second
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
 		return WireStats{}, err
@@ -301,7 +332,7 @@ func SyncSSH(srcSpec, dstSpec string, opts ...Option) (WireStats, error) {
 	if push {
 		protoErr = RunSender(localDir, rxReader, txCount, &stats, opts...)
 	} else {
-		protoErr = RunReceiver(localDir, rxReader, txCount, opts...)
+		protoErr = runReceiver(localDir, rxReader, txCount, &stats, cfg)
 	}
 	_ = stdinPipe.Close()
 	if protoErr != nil {
@@ -311,6 +342,13 @@ func SyncSSH(srcSpec, dstSpec string, opts ...Option) (WireStats, error) {
 	}
 	waitErr := cmd.Wait()
 
+	stats.TxBytes = txCount.n.Load()
+	stats.RxBytes = rxReader.n.Load()
+	stats.TotalWireBytes = stats.TxBytes + stats.RxBytes
+
+	if ctxErr := cfg.ctxErr(); ctxErr != nil {
+		return stats, ctxErr
+	}
 	if protoErr != nil {
 		if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
 			return stats, fmt.Errorf("%w (remote: %s)", protoErr, msg)
@@ -320,9 +358,5 @@ func SyncSSH(srcSpec, dstSpec string, opts ...Option) (WireStats, error) {
 	if waitErr != nil {
 		return stats, fmt.Errorf("zd ssh transport: %w (%s)", waitErr, strings.TrimSpace(stderrBuf.String()))
 	}
-
-	stats.TxBytes = txCount.n.Load()
-	stats.RxBytes = rxReader.n.Load()
-	stats.TotalWireBytes = stats.TxBytes + stats.RxBytes
 	return stats, nil
 }
