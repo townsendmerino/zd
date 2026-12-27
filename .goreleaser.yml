@@ -34,6 +34,7 @@ archives:
       - SECURITY.md
       - CHANGELOG.md
       - docs/FORMAT.md
+      - docs/pareto.svg
 
 checksum:
   name_template: "checksums.txt"
@@ -91,6 +92,12 @@ homebrew_casks:
     homepage: "https://github.com/townsendmerino/zd"
     description: "Binary delta patcher, directory delta bundler, and SSH/HTTP Range sync tool in pure Go"
     license: "Apache-2.0"
+    hooks:
+      post:
+        install: |
+          if OS.mac?
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/zd"]
+          end
 
 scoops:
   - name: zd
