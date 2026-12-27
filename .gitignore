@@ -1,0 +1,9 @@
+/zd
+/zd-*
+*.zd
+*.zdd
+*.zdi
+.zdmanifest
+*.zst
+*.xz
+.DS_Store

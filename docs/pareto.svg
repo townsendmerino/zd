@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1220 560" width="1220" height="560">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#0f172a"/>
+    <stop offset="100%" stop-color="#0b1120"/>
+  </linearGradient>
+  <linearGradient id="zdLine" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#38bdf8"/>
+    <stop offset="100%" stop-color="#22c55e"/>
+  </linearGradient>
+</defs>
+<rect x="0" y="0" width="1220" height="560" rx="16" fill="url(#bg)" stroke="#1e293b" stroke-width="1.5"/>
+<text x="34" y="40" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="20" font-weight="700">zd — Pareto Frontier vs. Standard C Tools (bsdiff, xdelta3, zstd, rsync)</text>
+<text x="34" y="61" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="12.5">Apple M1 Pro (8 cores, pure Go, CGO_ENABLED=0, GOEXPERIMENT=simd) · Up &amp; Right (↗) = Smaller Patch/Wire &amp; Faster</text>
+<rect x="810" y="43.5" width="32" height="3.5" rx="1.5" fill="url(#zdLine)"/>
+<circle cx="826" cy="45" r="5.5" fill="#22c55e" stroke="#f8fafc" stroke-width="1.5"/>
+<text x="850" y="49" fill="#e2e8f0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="12" font-weight="600">zd (-1, -2, -3)</text>
+<circle cx="964" cy="45" r="4.8" fill="#f59e0b"/>
+<text x="976" y="49" fill="#cbd5e1" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="12" font-weight="600">C Baselines (bsdiff / zstd / xdelta3 / rsync)</text>
+<rect x="26" y="82" width="572" height="454" rx="12" fill="#111827" fill-opacity="0.82" stroke="#1e293b" stroke-width="1"/>
+<text x="46" y="108" fill="#f1f5f9" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="14.5" font-weight="700">1. ARM64 Binary Patch (zz v0.1.0 → v0.2.0, 4.72 MB)</text>
+<text x="46" y="126" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="11.5">Patch Size (% of target, higher = smaller) vs. Diff Throughput (MB/s)</text>
+<line x1="96" y1="453.9" x2="570" y2="453.9" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="88" y="457.9" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">46%</text>
+<line x1="96" y1="401.8" x2="570" y2="401.8" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="88" y="405.8" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">44%</text>
+<line x1="96" y1="349.6" x2="570" y2="349.6" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="88" y="353.6" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">42%</text>
+<line x1="96" y1="297.4" x2="570" y2="297.4" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="88" y="301.4" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">40%</text>
+<line x1="96" y1="245.3" x2="570" y2="245.3" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="88" y="249.3" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">38%</text>
+<line x1="96" y1="193.1" x2="570" y2="193.1" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="88" y="197.1" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">36%</text>
+<line x1="139.3" y1="154" x2="139.3" y2="480" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="139.3" y="498" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">2</text>
+<line x1="217.1" y1="154" x2="217.1" y2="480" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="217.1" y="498" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">5</text>
+<line x1="310.3" y1="154" x2="310.3" y2="480" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="310.3" y="498" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">15</text>
+<line x1="412.5" y1="154" x2="412.5" y2="480" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="412.5" y="498" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">50</text>
+<line x1="505.7" y1="154" x2="505.7" y2="480" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="505.7" y="498" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">150</text>
+<line x1="549.1" y1="154" x2="549.1" y2="480" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="549.1" y="498" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">250</text>
+<line x1="96" y1="480" x2="570" y2="480" stroke="#334155" stroke-width="1.2"/>
+<line x1="96" y1="154" x2="96" y2="480" stroke="#334155" stroke-width="1.2"/>
+<text x="333.0" y="520" text-anchor="middle" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="12" font-weight="600">Diff Throughput (MB/s, log scale)</text>
+<circle cx="132.7" cy="222.1" r="5" fill="#f59e0b"/>
+<text x="141.7" y="214.1" text-anchor="start" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">bsdiff (37.1%, 2.6s)</text>
+<circle cx="163.2" cy="238.8" r="5" fill="#f59e0b"/>
+<text x="172.2" y="251.8" text-anchor="start" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">zstd -19 (37.8%, 1.8s)</text>
+<circle cx="250.8" cy="308.7" r="5" fill="#94a3b8"/>
+<text x="259.8" y="312.7" text-anchor="start" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">xdelta3 -9 (40.4%)</text>
+<circle cx="305.1" cy="385.1" r="5" fill="#94a3b8"/>
+<text x="314.1" y="389.1" text-anchor="start" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">xdelta3 -1 (43.4%)</text>
+<circle cx="538.4" cy="437.0" r="5" fill="#f59e0b"/>
+<text x="529.4" y="428.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">zstd -3 (45.4%)</text>
+<path d="M 299.2 193.1 L 337.8 196.5 L 465.9 239.8" fill="none" stroke="#22c55e" stroke-opacity="0.22" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 299.2 193.1 L 337.8 196.5 L 465.9 239.8" fill="none" stroke="url(#zdLine)" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="299.2" cy="193.1" r="6.8" fill="#22c55e" stroke="#f8fafc" stroke-width="2"/>
+<text x="291.2" y="182.1" text-anchor="end" fill="#4ade80" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12" font-weight="800">zd -3 (36.0%)</text>
+<circle cx="337.8" cy="196.5" r="6.8" fill="#22c55e" stroke="#f8fafc" stroke-width="2"/>
+<text x="347.8" y="188.5" text-anchor="start" fill="#4ade80" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12" font-weight="800">zd -2 (36.1%)</text>
+<circle cx="465.9" cy="239.8" r="6.8" fill="#22c55e" stroke="#f8fafc" stroke-width="2"/>
+<text x="455.9" y="258.8" text-anchor="end" fill="#4ade80" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12" font-weight="800">zd -1 (37.8%, 1.6 GB/s patch!)</text>
+<rect x="622" y="82" width="572" height="454" rx="12" fill="#111827" fill-opacity="0.82" stroke="#1e293b" stroke-width="1"/>
+<text x="642" y="108" fill="#f1f5f9" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="14.5" font-weight="700">2. Mixed SDK Tree Update (43.1 MB, 1,729 files: Binaries + Src)</text>
+<text x="642" y="126" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="11.5">Bundle / Wire Bytes (% of tree, higher = smaller) vs. Speed (MB/s)</text>
+<line x1="692" y1="471.2" x2="1166" y2="471.2" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="684" y="475.2" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">32%</text>
+<line x1="692" y1="400.7" x2="1166" y2="400.7" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="684" y="404.7" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">28%</text>
+<line x1="692" y1="330.2" x2="1166" y2="330.2" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="684" y="334.2" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">24%</text>
+<line x1="692" y1="259.7" x2="1166" y2="259.7" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="684" y="263.7" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">20%</text>
+<line x1="692" y1="189.2" x2="1166" y2="189.2" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="684" y="193.2" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">16%</text>
+<line x1="745.6" y1="154" x2="745.6" y2="480" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="745.6" y="498" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">2</text>
+<line x1="841.7" y1="154" x2="841.7" y2="480" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="841.7" y="498" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">5</text>
+<line x1="914.4" y1="154" x2="914.4" y2="480" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="914.4" y="498" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">10</text>
+<line x1="987.2" y1="154" x2="987.2" y2="480" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="987.2" y="498" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">20</text>
+<line x1="1059.9" y1="154" x2="1059.9" y2="480" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="1059.9" y="498" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">40</text>
+<line x1="1132.6" y1="154" x2="1132.6" y2="480" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="1132.6" y="498" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">80</text>
+<line x1="692" y1="480" x2="1166" y2="480" stroke="#334155" stroke-width="1.2"/>
+<line x1="692" y1="154" x2="692" y2="480" stroke="#334155" stroke-width="1.2"/>
+<text x="929.0" y="520" text-anchor="middle" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="12" font-weight="600">End-to-End Diff / Sync Throughput (MB/s, log scale)</text>
+<circle cx="728.5" cy="197.0" r="5" fill="#f59e0b"/>
+<text x="737.5" y="201.0" text-anchor="start" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.8">tar+zstd -19 (16.4%, 25.4s)</text>
+<circle cx="922.5" cy="218.1" r="5" fill="#94a3b8"/>
+<text x="914.5" y="210.1" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.8">tar+xdelta3 -9 (17.6%)</text>
+<circle cx="967.6" cy="254.1" r="5" fill="#94a3b8"/>
+<text x="958.6" y="248.1" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.8">tar+xdelta3 -1 (19.7%)</text>
+<circle cx="1068.2" cy="271.4" r="5" fill="#f59e0b"/>
+<text x="1076.2" y="264.4" text-anchor="start" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.8">tar+zstd -3 (20.7%)</text>
+<circle cx="988.2" cy="442.6" r="5" fill="#f59e0b"/>
+<text x="998.2" y="446.6" text-anchor="start" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.8">rsync -az pipe (30.4%)</text>
+<path d="M 990.3 183.8 L 1034.8 185.2 L 1104.1 201.2" fill="none" stroke="#22c55e" stroke-opacity="0.22" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 990.3 183.8 L 1034.8 185.2 L 1104.1 201.2" fill="none" stroke="url(#zdLine)" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="990.3" cy="183.8" r="6.8" fill="#22c55e" stroke="#f8fafc" stroke-width="2"/>
+<text x="982.3" y="172.8" text-anchor="end" fill="#4ade80" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="800">zd dir-diff -3 (15.7%)</text>
+<circle cx="1034.8" cy="185.2" r="6.8" fill="#22c55e" stroke="#f8fafc" stroke-width="2"/>
+<text x="1040.8" y="174.2" text-anchor="start" fill="#4ade80" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="800">zd dir-diff -2 (15.8%)</text>
+<circle cx="1104.1" cy="201.2" r="6.8" fill="#22c55e" stroke="#f8fafc" stroke-width="2"/>
+<text x="1098.1" y="219.2" text-anchor="end" fill="#4ade80" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="800">zd dir-diff -1 (16.7%)</text>
+<path d="M 987.7 273.1 L 1031.1 277.9 L 1082.7 327.0" fill="none" stroke="#38bdf8" stroke-width="2.6" stroke-dasharray="6,4" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="987.7" cy="273.1" r="5.8" fill="#38bdf8" stroke="#f8fafc" stroke-width="1.6"/>
+<text x="977.7" y="287.1" text-anchor="end" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.2" font-weight="700">zd sync -3 (20.8%)</text>
+<circle cx="1031.1" cy="277.9" r="5.8" fill="#38bdf8" stroke="#f8fafc" stroke-width="1.6"/>
+<text x="1031.1" y="295.9" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.2" font-weight="700">zd sync -2 (21.0%)</text>
+<circle cx="1082.7" cy="327.0" r="5.8" fill="#38bdf8" stroke="#f8fafc" stroke-width="1.6"/>
+<text x="1090.7" y="341.0" text-anchor="start" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.2" font-weight="700">zd sync -1 (23.8%)</text>
+</svg>
