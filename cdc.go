@@ -965,6 +965,20 @@ func isInternalStagingRel(rel string) bool {
 	return strings.HasPrefix(rel, ".zd.donor.")
 }
 
+// removeStaleStagedDonors deletes staged donor files that an earlier receive left in the root
+// when it was killed before it could clean up. Scans skip them, so nothing else ever would.
+func removeStaleStagedDonors(root *os.Root) {
+	ents, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return
+	}
+	for _, de := range ents {
+		if name := de.Name(); isInternalStagingRel(name) && strings.HasSuffix(name, ".tmp") && de.Type().IsRegular() {
+			_ = root.Remove(name)
+		}
+	}
+}
+
 func randomTempName(dirSlash string) string {
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
@@ -1541,10 +1555,16 @@ func writeFileInPreparedDir(root *os.Root, dirSlash, relPath string, data []byte
 }
 
 // copyFileInPreparedDir streams srcRel (of exact expectedSize) from srcRoot to dstRel in dstRoot
-// using a pooled 128 KiB scratch buffer without buffering large files on the heap, returning CRC-32C.
-func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64, dstRoot *os.Root, dirSlash, dstRel string, mode fs.FileMode, modUnix int64, tracker ...*destAliasTracker) (uint32, error) {
+// using a pooled 128 KiB scratch buffer without buffering large files on the heap.
+// The copy is checked against wantCRC before it replaces anything: on a mismatch the function
+// returns mismatchErr and whatever was at dstRel beforehand is left exactly as it was. Checking
+// after the rename would already have destroyed the previous version of the destination.
+func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64, wantCRC uint32, mismatchErr error, dstRoot *os.Root, dirSlash, dstRel string, mode fs.FileMode, modUnix int64, tracker ...*destAliasTracker) error {
 	if expectedSize == 0 {
-		return 0, writeFileInPreparedDir(dstRoot, dirSlash, dstRel, nil, mode, modUnix, tracker...)
+		if wantCRC != 0 {
+			return mismatchErr
+		}
+		return writeFileInPreparedDir(dstRoot, dirSlash, dstRel, nil, mode, modUnix, tracker...)
 	}
 	var tr *destAliasTracker
 	if len(tracker) > 0 {
@@ -1553,16 +1573,16 @@ func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64,
 
 	inF, err := srcRoot.Open(filepath.FromSlash(srcRel))
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer inF.Close()
 
 	st, sErr := inF.Stat()
 	if sErr != nil {
-		return 0, sErr
+		return sErr
 	}
 	if !st.Mode().IsRegular() || st.Size() != int64(expectedSize) {
-		return 0, ErrBaseMismatch
+		return ErrBaseMismatch
 	}
 
 	scratch := scanBufPool.Get().(*[scanScratchSize]byte)
@@ -1572,11 +1592,14 @@ func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64,
 		buf := scratch[:int(expectedSize)]
 		if _, rErr := io.ReadFull(inF, buf); rErr != nil {
 			if rErr == io.EOF || rErr == io.ErrUnexpectedEOF {
-				return 0, ErrBaseMismatch
+				return ErrBaseMismatch
 			}
-			return 0, rErr
+			return rErr
 		}
-		return crc32c(buf), writeFileInPreparedDir(dstRoot, dirSlash, dstRel, buf, mode, modUnix, tr)
+		if crc32c(buf) != wantCRC {
+			return mismatchErr
+		}
+		return writeFileInPreparedDir(dstRoot, dirSlash, dstRel, buf, mode, modUnix, tr)
 	}
 
 	perm := mode.Perm()
@@ -1603,7 +1626,7 @@ func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64,
 	if err != nil && useDirectExcl && os.IsExist(err) {
 		if tr != nil {
 			if stEx, lErr := dstRoot.Lstat(dstNative); lErr == nil && stEx.Mode().IsRegular() {
-				return 0, ErrCorrupt
+				return ErrCorrupt
 			}
 		}
 		useDirectExcl = false
@@ -1611,7 +1634,7 @@ func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64,
 		outF, err = openOut(writeTarget)
 	}
 	if err != nil {
-		return 0, err
+		return err
 	}
 
 	var crc uint32
@@ -1639,6 +1662,11 @@ func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64,
 	if copyErr == nil && copied != expectedSize {
 		copyErr = ErrBaseMismatch
 	}
+	if copyErr == nil && crc != wantCRC {
+		// writeTarget is a file this call created (a temp name, or dstRel when it did not
+		// exist), so removing it below cannot take a pre-existing destination with it.
+		copyErr = mismatchErr
+	}
 	if copyErr == nil {
 		if outF.Chmod(perm) != nil {
 			_ = dstRoot.Chmod(writeTarget, perm)
@@ -1648,9 +1676,9 @@ func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64,
 	if copyErr != nil || cErr != nil {
 		_ = dstRoot.Remove(writeTarget)
 		if copyErr != nil {
-			return 0, copyErr
+			return copyErr
 		}
-		return 0, cErr
+		return cErr
 	}
 	mt := time.Unix(modUnix, 0).UTC()
 	_ = dstRoot.Chtimes(writeTarget, mt, mt)
@@ -1660,14 +1688,14 @@ func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64,
 			if stEx, sErr := dstRoot.Lstat(dstNative); sErr == nil && stEx.Mode().IsRegular() {
 				_ = dstRoot.Chmod(dstNative, 0o644)
 				if err2 := dstRoot.Rename(writeTarget, dstNative); err2 == nil {
-					return crc, nil
+					return nil
 				}
 			}
 			_ = dstRoot.Remove(writeTarget)
-			return 0, err
+			return err
 		}
 	}
-	return crc, nil
+	return nil
 }
 
 // writeFileInRoot atomically writes data to slash-separated relPath inside root via O_EXCL
@@ -1738,6 +1766,7 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 	type diskItem struct {
 		rel   string
 		isDir bool
+		other bool // neither a directory nor a regular file (symlink, device, FIFO, socket)
 	}
 	var items []diskItem
 	seenDiskDirs := make(map[string]bool)
@@ -1750,7 +1779,7 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 			return nil
 		}
 		isDir := d.IsDir()
-		items = append(items, diskItem{rel: rel, isDir: isDir})
+		items = append(items, diskItem{rel: rel, isDir: isDir, other: !isDir && !d.Type().IsRegular()})
 		if isDir {
 			seenDiskDirs[rel] = true
 		} else {
@@ -1845,6 +1874,19 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 			idx += slash + 1
 		}
 	}
+	if !deleteExtraneous {
+		// Directories nested in an obstructed directory are obstructed too and go with it;
+		// only the files beneath it stay, and those are what make its removal fail.
+		var rels []string
+		for i := range items {
+			if !items[i].isDir {
+				rels = append(rels, items[i].rel)
+			}
+		}
+		if dir, occupied := firstOccupiedDir(rels, obstructedDirs); occupied {
+			return fmt.Errorf("%w: %q", ErrDirNotEmpty, dir)
+		}
+	}
 	for i := range items {
 		if items[i].isDir && deleteExtraneous && hasObstructedAncestor(items[i].rel) {
 			_ = root.Chmod(filepath.FromSlash(items[i].rel), 0o755)
@@ -1855,6 +1897,8 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 		shouldRemove := false
 		inObstructedDir := hasObstructedAncestor(it.rel)
 		if !it.isDir && hasDirObstruction(it.rel) {
+			shouldRemove = true
+		} else if it.other && hasFileConflict(it.rel) {
 			shouldRemove = true
 		} else if !it.isDir && deleteExtraneous && (inObstructedDir || (hasFileConflict(it.rel) && !wantFiles[it.rel])) {
 			shouldRemove = true
@@ -1868,7 +1912,7 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 			}
 			nat := filepath.FromSlash(it.rel)
 			if err := root.Remove(nat); err != nil && !os.IsNotExist(err) {
-				if !it.isDir {
+				if !it.isDir && !it.other {
 					_ = root.Chmod(nat, 0o666)
 					err = root.Remove(nat)
 				}
@@ -1881,8 +1925,34 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 	return nil
 }
 
-// pruneDestinationRoot removes extraneous entries (including symlinks) when WithDelete(true) is
-// active, and clears file-vs-directory type obstructions. Before removing any entry on
+// firstOccupiedDir reports the first directory in doomed that still has an entry beneath it.
+// rels must list every path on disk. Without WithDelete nothing beneath such a directory is
+// removed, so removing the directory itself is bound to fail; callers check this before they
+// change anything, because failing halfway leaves a tree that matches neither old nor new.
+func firstOccupiedDir(rels []string, doomed map[string]bool) (string, bool) {
+	if len(doomed) == 0 {
+		return "", false
+	}
+	for _, rel := range rels {
+		for idx := 0; ; {
+			slash := strings.IndexByte(rel[idx:], '/')
+			if slash < 0 {
+				break
+			}
+			if anc := rel[:idx+slash]; doomed[anc] {
+				return anc, true
+			}
+			idx += slash + 1
+		}
+	}
+	return "", false
+}
+
+// pruneDestinationRoot removes extraneous files and directories when WithDelete(true) is active,
+// and clears file-vs-directory type obstructions. Symlinks and other non-regular entries are never
+// scanned or transferred, so the target tree cannot say whether they belong: they are removed
+// only when they sit on or under a path the target needs, and the directories that hold one are
+// kept with it. Before removing any entry on
 // case-insensitive or Unicode-normalizing filesystems, it checks os.SameFile against wanted
 // sibling paths and renames any remaining alias to its canonical wanted spelling instead of deleting.
 func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map[string]bool, deleteExtraneous bool) error {
@@ -1890,6 +1960,7 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 	type diskItem struct {
 		rel   string
 		isDir bool
+		other bool // neither a directory nor a regular file (symlink, device, FIFO, socket)
 	}
 	var items []diskItem
 	seenDiskDirs := make(map[string]bool)
@@ -1902,7 +1973,7 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 			return nil
 		}
 		isDir := d.IsDir()
-		items = append(items, diskItem{rel: rel, isDir: isDir})
+		items = append(items, diskItem{rel: rel, isDir: isDir, other: !isDir && !d.Type().IsRegular()})
 		if isDir {
 			seenDiskDirs[rel] = true
 		} else {
@@ -1915,23 +1986,24 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 	}
 
 	missingWantFilesByDir := make(map[string][]string)
-	missingWantDirsByDir := make(map[string][]string)
-	if deleteExtraneous {
-		for wf := range wantFiles {
-			if !seenDiskNonDirs[wf] {
-				d := path.Dir(wf)
-				missingWantFilesByDir[d] = append(missingWantFilesByDir[d], wf)
-			}
+	for wf := range wantFiles {
+		if !seenDiskNonDirs[wf] {
+			d := path.Dir(wf)
+			missingWantFilesByDir[d] = append(missingWantFilesByDir[d], wf)
 		}
-		for wd := range keepDirs {
-			if !seenDiskDirs[wd] {
-				d := path.Dir(wd)
-				missingWantDirsByDir[d] = append(missingWantDirsByDir[d], wd)
-			}
+	}
+	missingWantDirsByDir := make(map[string][]string)
+	for wd := range keepDirs {
+		if !seenDiskDirs[wd] {
+			d := path.Dir(wd)
+			missingWantDirsByDir[d] = append(missingWantDirsByDir[d], wd)
 		}
 	}
 
 	resolveWantedAlias := func(it diskItem) (string, bool) {
+		if it.other {
+			return "", false
+		}
 		par := path.Dir(it.rel)
 		var cands []string
 		if it.isDir {
@@ -1954,16 +2026,98 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 		return "", false
 	}
 
+	hasDirObstruction := func(rel string) bool {
+		if keepDirs[rel] {
+			return true
+		}
+		cands := missingWantDirsByDir[path.Dir(rel)]
+		if len(cands) == 0 {
+			return false
+		}
+		stIt, err := root.Lstat(filepath.FromSlash(rel))
+		if err != nil {
+			return false
+		}
+		for _, kd := range cands {
+			if stK, kErr := root.Lstat(filepath.FromSlash(kd)); kErr == nil && os.SameFile(stIt, stK) {
+				return true
+			}
+		}
+		return false
+	}
+	hasFileConflict := func(rel string) bool {
+		if wantFiles[rel] {
+			return true
+		}
+		for idx := 0; ; {
+			slash := strings.IndexByte(rel[idx:], '/')
+			if slash < 0 {
+				break
+			}
+			if wantFiles[rel[:idx+slash]] {
+				return true
+			}
+			idx += slash + 1
+		}
+		cands := missingWantFilesByDir[path.Dir(rel)]
+		if len(cands) == 0 {
+			return false
+		}
+		if stIt, err := root.Lstat(filepath.FromSlash(rel)); err == nil {
+			for _, wf := range cands {
+				if stW, wErr := root.Lstat(filepath.FromSlash(wf)); wErr == nil && os.SameFile(stIt, stW) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	obstructedDirs := make(map[string]bool)
+	for i := range items {
+		if items[i].isDir && hasFileConflict(items[i].rel) {
+			obstructedDirs[items[i].rel] = true
+		}
+	}
+
+	if !deleteExtraneous {
+		var rels []string
+		for i := range items {
+			if !items[i].isDir {
+				rels = append(rels, items[i].rel)
+			}
+		}
+		if dir, occupied := firstOccupiedDir(rels, obstructedDirs); occupied {
+			return fmt.Errorf("%w: %q", ErrDirNotEmpty, dir)
+		}
+	}
+
+	// retained holds the extraneous directories that must stay because an unrepresentable entry
+	// beneath them was kept. Children are visited before their parents.
+	retained := make(map[string]bool)
+
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
 		shouldRemove := false
 		if deleteExtraneous {
+			if it.isDir && retained[it.rel] {
+				if par := path.Dir(it.rel); par != "." {
+					retained[par] = true
+				}
+				continue
+			}
 			if it.isDir && !keepDirs[it.rel] {
 				if canon, isAlias := resolveWantedAlias(it); isAlias {
 					_ = renameViaTempInRoot(root, path.Dir(it.rel), filepath.FromSlash(it.rel), filepath.FromSlash(canon))
 					continue
 				}
 				shouldRemove = true
+			} else if it.other {
+				if hasDirObstruction(it.rel) || hasFileConflict(it.rel) {
+					shouldRemove = true
+				} else if par := path.Dir(it.rel); par != "." {
+					retained[par] = true
+				}
 			} else if !it.isDir && !wantFiles[it.rel] {
 				if canon, isAlias := resolveWantedAlias(it); isAlias {
 					_ = renameViaTempInRoot(root, path.Dir(it.rel), filepath.FromSlash(it.rel), filepath.FromSlash(canon))
@@ -1972,9 +2126,11 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 				shouldRemove = true
 			}
 		} else {
-			if !it.isDir && keepDirs[it.rel] {
+			if !it.isDir && hasDirObstruction(it.rel) {
 				shouldRemove = true
-			} else if it.isDir && wantFiles[it.rel] {
+			} else if it.other && hasFileConflict(it.rel) {
+				shouldRemove = true
+			} else if it.isDir && obstructedDirs[it.rel] {
 				shouldRemove = true
 			}
 		}
@@ -1988,7 +2144,7 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 			}
 			nat := filepath.FromSlash(it.rel)
 			if err := root.Remove(nat); err != nil && !os.IsNotExist(err) {
-				if !it.isDir {
+				if !it.isDir && !it.other {
 					_ = root.Chmod(nat, 0o666)
 					err = root.Remove(nat)
 				}

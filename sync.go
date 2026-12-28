@@ -589,13 +589,23 @@ func runReceiverV2(
 			if st, lErr := dstRoot.Lstat(origNat); lErr == nil && st.IsDir() {
 				_ = dstRoot.Remove(origNat)
 			}
-			if _, lErr := dstRoot.Lstat(origNat); os.IsNotExist(lErr) {
+			st, lErr := dstRoot.Lstat(origNat)
+			switch {
+			case os.IsNotExist(lErr):
 				if par := path.Dir(sd.origRel); par != "." && par != "" {
 					_ = mkdirAllInRoot(dstRoot, par)
 					_ = dstRoot.Chmod(filepath.FromSlash(par), 0o755)
 				}
 				_ = dstRoot.Rename(tmpNat, origNat)
+			case lErr == nil && st.Mode().IsRegular():
+				// An uncommitted file sits where the donor came from: the complete old file
+				// is the better thing to leave behind.
+				_ = dstRoot.Rename(tmpNat, origNat)
 			}
+			// The donor's path may now hold a directory with new content, so it cannot go
+			// back. No later run looks at staged donors, so leaving it would strand a full
+			// copy of the old file in the destination root for good.
+			_ = dstRoot.Remove(tmpNat)
 		}
 	}()
 
@@ -675,14 +685,9 @@ func runReceiverV2(
 				markCommitted(tk.path)
 				return
 			}
-			crc, cErr := copyFileInPreparedDir(dstRoot, donorRelPath[tk.refIdx], tk.size, dstRoot, tk.dirSlash, tk.path, tk.mode, tk.modTime, aliasTracker)
+			cErr := copyFileInPreparedDir(dstRoot, donorRelPath[tk.refIdx], tk.size, tk.crc, ErrChecksum, dstRoot, tk.dirSlash, tk.path, tk.mode, tk.modTime, aliasTracker)
 			if cErr != nil {
 				initFE.Set(cErr)
-				return
-			}
-			if crc != tk.crc {
-				_ = dstRoot.Remove(filepath.FromSlash(tk.path))
-				initFE.Set(ErrChecksum)
 				return
 			}
 			markCommitted(tk.path)
@@ -1179,14 +1184,10 @@ func runReceiverV2(
 			}
 			tk := &tasks[tIdx]
 			donorPath := tasks[tk.refIdx].path
-			crc, cErr := copyFileInPreparedDir(dstRoot, donorPath, tk.size, dstRoot, tk.dirSlash, tk.path, tk.mode, tk.modTime, aliasTracker)
+			cErr := copyFileInPreparedDir(dstRoot, donorPath, tk.size, tk.crc, ErrChecksum, dstRoot, tk.dirSlash, tk.path, tk.mode, tk.modTime, aliasTracker)
 			if cErr != nil {
 				scFE.Set(cErr)
 				return
-			}
-			if crc != tk.crc {
-				_ = dstRoot.Remove(filepath.FromSlash(tk.path))
-				scFE.Set(ErrChecksum)
 			}
 		}
 		if len(selfCloneIdxs) == 1 || cfg.workers <= 1 {
@@ -1224,6 +1225,8 @@ func runReceiverV2(
 		if err := pruneDestinationRoot(dstRoot, wantDirs, wantFiles, true); err != nil {
 			return err
 		}
+	} else {
+		removeStaleStagedDonors(dstRoot)
 	}
 
 	for i := len(dirTasks) - 1; i >= 0; i-- {
@@ -1585,14 +1588,9 @@ func runReceiverLegacyV1(
 				}
 				return
 			}
-			crc, cErr := copyFileInPreparedDir(dstRoot, oldEntries[tk.oldIdx].Path, uint64(tk.size), dstRoot, tk.dirSlash, tk.path, tk.mode, tk.modTime, aliasTracker)
+			cErr := copyFileInPreparedDir(dstRoot, oldEntries[tk.oldIdx].Path, uint64(tk.size), tk.crc, ErrChecksum, dstRoot, tk.dirSlash, tk.path, tk.mode, tk.modTime, aliasTracker)
 			if cErr != nil {
 				setApplyErr(cErr)
-				return
-			}
-			if crc != tk.crc {
-				_ = dstRoot.Remove(filepath.FromSlash(tk.path))
-				setApplyErr(ErrChecksum)
 				return
 			}
 			return

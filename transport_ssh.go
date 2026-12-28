@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -124,6 +125,23 @@ func isSafeSSHHost(host string) bool {
 
 // shellQuotePOSIX wraps s in single quotes for POSIX remote shells, rejecting control characters
 // (including \x00, \n, \r) and escaping single quotes and '!' (for csh/tcsh safety).
+// shellQuoteRemotePath quotes a remote path for the login shell, leaving a leading "~" or "~/"
+// outside the quotes so that host:~/dir means the remote home directory, as it does for scp
+// and rsync. Only the bare tilde is expanded: "~user" stays literal.
+func shellQuoteRemotePath(p string) (string, error) {
+	if p == "~" || p == "~/" {
+		return "~/", nil
+	}
+	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+		q, err := shellQuotePOSIX(rest)
+		if err != nil {
+			return "", err
+		}
+		return "~/" + q, nil
+	}
+	return shellQuotePOSIX(p)
+}
+
 func shellQuotePOSIX(s string) (string, error) {
 	if s == "" {
 		return "", ErrInvalidEndpoint
@@ -279,7 +297,7 @@ func SyncSSH(srcSpec, dstSpec string, opts ...Option) (WireStats, error) {
 		localDir = dstEP.Path
 		roleFlag = "--sender"
 	}
-	qPath, err := shellQuotePOSIX(remotePath)
+	qPath, err := shellQuoteRemotePath(remotePath)
 	if err != nil {
 		return WireStats{}, err
 	}
@@ -331,6 +349,9 @@ func SyncSSH(srcSpec, dstSpec string, opts ...Option) (WireStats, error) {
 
 	var stats WireStats
 	var protoErr error
+	// The receiver's final ACK is what makes a sync succeed. Once it is in, a remote shell
+	// that is slow to hang up is cut off after a grace period, and that is not a failure.
+	var cutOffAfterAck atomic.Bool
 	if push {
 		protoErr = RunSender(localDir, rxReader, txCount, &stats, opts...)
 	} else {
@@ -365,6 +386,7 @@ func SyncSSH(srcSpec, dstSpec string, opts ...Option) (WireStats, error) {
 				cancel()
 			}
 		case <-time.After(3 * time.Second):
+			cutOffAfterAck.Store(true)
 			_ = stdoutPipe.Close()
 			cancel()
 		case <-subCtx.Done():
@@ -372,7 +394,12 @@ func SyncSSH(srcSpec, dstSpec string, opts ...Option) (WireStats, error) {
 			cancel()
 		}
 	}
-	waitTimer := time.AfterFunc(3*time.Second, cancel)
+	waitTimer := time.AfterFunc(3*time.Second, func() {
+		if protoErr == nil {
+			cutOffAfterAck.Store(true)
+		}
+		cancel()
+	})
 	waitErr := cmd.Wait()
 	waitTimer.Stop()
 
@@ -389,7 +416,7 @@ func SyncSSH(srcSpec, dstSpec string, opts ...Option) (WireStats, error) {
 		}
 		return stats, protoErr
 	}
-	if waitErr != nil {
+	if waitErr != nil && !cutOffAfterAck.Load() {
 		return stats, fmt.Errorf("zd ssh transport: %w (%s)", waitErr, strings.TrimSpace(stderrBuf.String()))
 	}
 	return stats, nil

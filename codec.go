@@ -51,6 +51,9 @@ var (
 	ErrBaseMismatch = errors.New("zd: base file size or CRC-32C does not match patch")
 	// ErrLimitExceeded indicates an input, output, or stream metadata table exceeds the configured WithMaxMemory budget.
 	ErrLimitExceeded = errors.New("zd: size or memory limit exceeded")
+	// ErrDirNotEmpty is returned, before the destination is modified, when a file must take
+	// the place of a destination directory that still has contents and WithDelete is off.
+	ErrDirNotEmpty = errors.New("zd: destination directory is not empty and must become a file (retry with WithDelete)")
 )
 
 var crcTab = crc32.MakeTable(crc32.Castagnoli)
@@ -98,13 +101,19 @@ func (e *firstErr) Err() error {
 
 // memLimiter coordinates concurrent worker memory allocations under a shared WithMaxMemory budget,
 // blocking workers when sibling tasks temporarily hold memory and failing with ErrLimitExceeded
-// only when a single item exceeds the total available budget.
+// when a single item can never fit in the budget left over after permanent reservations.
+//
+// A goroutine must not call Acquire while it still holds an earlier grant from the same limiter:
+// the wait can only be ended by another holder releasing, so nested grants can wait forever.
+// Callers that need several buffers at once either sum them into one grant or draw them from
+// separate limiters in a fixed order.
 type memLimiter struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	limit   int64
-	used    int64
-	aborted bool
+	mu       sync.Mutex
+	cond     *sync.Cond
+	limit    int64
+	used     int64
+	reserved int64 // part of used taken by Reserve; never released
+	aborted  bool
 }
 
 func newMemLimiter(limit int64) *memLimiter {
@@ -126,6 +135,7 @@ func (l *memLimiter) Reserve(n int64) bool {
 		return false
 	}
 	l.used += n
+	l.reserved += n
 	return true
 }
 
@@ -141,7 +151,9 @@ func (l *memLimiter) Acquire(ctx context.Context, n int64) (func(), error) {
 		return func() {}, nil
 	}
 	l.mu.Lock()
-	if n > l.limit {
+	// Reserved bytes are never released, so a request larger than what they leave over
+	// would wait forever rather than merely until a sibling finishes.
+	if n > l.limit-l.reserved {
 		l.mu.Unlock()
 		return nil, ErrLimitExceeded
 	}
@@ -423,6 +435,8 @@ func WithMaxMemory(bytes int64) Option { return func(c *config) { c.maxMemory = 
 func WithMaxOutput(bytes int64) Option { return func(c *config) { c.maxOutput = bytes } }
 
 // WithDelete removes extraneous destination files and directories during PatchDir, RunReceiver, SyncWire, SyncSSH, and SyncHTTPDir.
+// Symlinks and other non-regular entries are never transferred, so they are not treated as extraneous: they are
+// left in place, along with the directories that hold them, unless they sit on or under a path the target needs.
 func WithDelete(enable bool) Option { return func(c *config) { c.deleteDst = enable } }
 
 // WithRemoteShell specifies the remote shell command (e.g. "ssh -p 2222") used by SyncSSH.

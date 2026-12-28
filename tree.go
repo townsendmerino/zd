@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -75,8 +76,17 @@ func computeReferencedBaseDigest(referenced []bool, crcs []uint32) [16]byte {
 	return out
 }
 
+func doubleMemBudget(m int64) int64 {
+	if m > math.MaxInt64/2 {
+		return math.MaxInt64
+	}
+	return m * 2
+}
+
 // DiffDir computes a solid ZDD1 directory delta bundle transforming oldDir into newDir,
 // automatically pairing renamed, copied, and relocated+edited files across the directory tree.
+// Unchanged entries whose path, mode, size, and content match oldDir are encoded compactly by
+// base index without re-storing mtime, so PatchDir preserves oldDir's mtimes for unchanged entries.
 func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 	cfg := applyOptions(opts)
 	if err := cfg.ctxErr(); err != nil {
@@ -245,7 +255,7 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 	}
 	results := make([]perEntryResult, len(newEntries))
 	var diffFE firstErr
-	memSem := newMemLimiter(cfg.maxMemory * 2)
+	memSem := newMemLimiter(doubleMemBudget(cfg.maxMemory))
 	setDiffErr := func(err error) {
 		if err != nil {
 			diffFE.Set(err)
@@ -617,6 +627,8 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 
 // PatchDir reconstructs a target directory tree in outDir from oldDir and a ZDD1 bundle,
 // verifying base directory structure and per-file Castagnoli CRC-32C digests (supports in-place outDir == oldDir).
+// Base-tree verification intentionally ignores mtimes so patches apply cleanly against fresh copies
+// of oldDir; unchanged entries inherit their mtime from oldDir.
 func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 	cfg := applyOptions(opts)
 	if err := cfg.ctxErr(); err != nil {
@@ -1190,14 +1202,23 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 	}
 
 	var writeFE firstErr
+	// Two budgets, always taken in the order base -> work, so no worker ever waits on memory
+	// that it is holding itself:
+	//   - memSem (maxMemory) covers base files: preloaded, shared, and per-job reads. Their sum
+	//     is bounded by totalReferencedOld <= maxMemory above, so these grants do not wait.
+	//   - workSem (2 * maxMemory, the same headroom DiffDir uses) covers what one job builds:
+	//     the output plus, when needed, a filtered copy of its base, taken as a single grant.
+	//     Each is <= maxMemory, so a lone job always fits and holders never ask for more.
 	memSem := newMemLimiter(cfg.maxMemory)
 	if preloadedBytes > 0 && !memSem.Reserve(preloadedBytes) {
 		return ErrLimitExceeded
 	}
+	workSem := newMemLimiter(doubleMemBudget(cfg.maxMemory))
 	setWriteErr := func(err error) {
 		if err != nil {
 			writeFE.Set(err)
 			memSem.Abort()
+			workSem.Abort()
 		}
 	}
 
@@ -1294,13 +1315,9 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 				}
 				return
 			}
-			crc, err := copyFileInPreparedDir(oldRoot, oldEntries[jb.oldIdx].Path, uint64(jb.size), outRoot, jb.dirSlash, jb.path, jb.mode, jb.modTime, aliasTracker)
+			err := copyFileInPreparedDir(oldRoot, oldEntries[jb.oldIdx].Path, uint64(jb.size), recordedOldCRC[jb.oldIdx].Load(), ErrBaseMismatch, outRoot, jb.dirSlash, jb.path, jb.mode, jb.modTime, aliasTracker)
 			if err != nil {
 				setWriteErr(err)
-				return
-			}
-			if crc != recordedOldCRC[jb.oldIdx].Load() {
-				setWriteErr(ErrBaseMismatch)
 				return
 			}
 			return
@@ -1323,8 +1340,15 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 				return
 			}
 
+			// One grant for everything this job allocates: asking for the filtered copy
+			// separately while holding the output grant could wait forever.
+			workNeed := int64(jb.size)
+			needFiltCopy := len(jb.oldSpans) > 0 && !ownedOld
+			if needFiltCopy {
+				workNeed += int64(len(oldData))
+			}
 			var aErr error
-			releaseOut, aErr = memSem.Acquire(cfg.ctx, int64(jb.size))
+			releaseOut, aErr = workSem.Acquire(cfg.ctx, workNeed)
 			if aErr != nil {
 				doneBase()
 				setWriteErr(aErr)
@@ -1332,19 +1356,10 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			}
 
 			workOld := oldData
-			var relFilt func()
 			if len(jb.oldSpans) > 0 {
 				if ownedOld {
 					exe.FilterForward(workOld, jb.oldSpans)
 				} else {
-					rf, fErr := memSem.Acquire(cfg.ctx, int64(len(oldData)))
-					if fErr != nil {
-						releaseOut()
-						doneBase()
-						setWriteErr(fErr)
-						return
-					}
-					relFilt = rf
 					ob := make([]byte, len(oldData))
 					copy(ob, oldData)
 					exe.FilterForward(ob, jb.oldSpans)
@@ -1367,9 +1382,6 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			)
 			workOld = nil
 			oldData = nil
-			if relFilt != nil {
-				relFilt()
-			}
 			doneBase()
 			if !okA {
 				releaseOut()

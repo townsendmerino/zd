@@ -400,6 +400,9 @@ func main() {
 				}
 			}
 
+		case srcEP.Kind == zd.EndpointHTTP || dstEP.Kind == zd.EndpointHTTP:
+			must(ctx, unsupportedHTTPSync(srcEP, dstEP))
+
 		case srcEP.Kind == zd.EndpointSSH || dstEP.Kind == zd.EndpointSSH:
 			st, err := zd.SyncSSH(args[0], args[1], opts...)
 			must(ctx, err)
@@ -454,6 +457,16 @@ func runServerMode(ctx context.Context, args []string) {
 	} else {
 		must(ctx, zd.RunSender(rem[0], os.Stdin, os.Stdout, nil, opts...))
 	}
+}
+
+// unsupportedHTTPSync explains why a sync with an HTTP endpoint cannot run. Only pulling from
+// an HTTP source into a local path is supported; without this check any other combination fell
+// through to a local sync that treated the URL as a relative directory name.
+func unsupportedHTTPSync(src, dst zd.Endpoint) error {
+	if dst.Kind == zd.EndpointHTTP {
+		return fmt.Errorf("zd sync: cannot write to an HTTP destination %q (HTTP is a read-only source; publish with zd http-index and upload the files)", dst.Path)
+	}
+	return fmt.Errorf("zd sync: an HTTP source can only be synced to a local path, not %q", dst.Path)
 }
 
 func must(ctx context.Context, err error) {

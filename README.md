@@ -182,6 +182,8 @@ zd http-index ./dist/
 zd sync --delete https://cdn.example.com/dist/ ./local-app/
 ```
 
+> **Note on symlinks & `--delete`:** `zd` operates strictly on regular files and directories within `os.Root` containment (skipping symlinks and special device nodes during scans). Under `--delete` / `WithDelete(true)`, existing destination symlinks and their ancestor directories are left intact unless they obstruct a path required by the target tree.
+
 ---
 
 ## Benchmarks (Apple M1 Pro, 8 Cores)

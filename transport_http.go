@@ -208,6 +208,8 @@ func BuildHTTPFileIndex(data []byte, opts ...Option) ([]byte, error) {
 
 // SyncHTTPFile updates localPath to match remoteFileURL by fetching remoteFileURL+".zdi", reusing matching
 // local FastCDC chunks, downloading only missing byte ranges, and verifying CRC-32C + full SHA-256.
+// Single-file ZDHI (.zdi) indices carry content digests rather than filesystem mtime, so unchanged
+// local files keep their existing mtime and updated files receive the current wall-clock mtime.
 func SyncHTTPFile(remoteFileURL, localPath string, opts ...Option) (HTTPStats, error) {
 	cfg := applyOptions(opts)
 	if err := cfg.ctxErr(); err != nil {
@@ -1120,14 +1122,9 @@ func SyncHTTPDir(baseURL, localDstDir string, opts ...Option) (HTTPStats, error)
 					return
 				}
 			} else {
-				crc, cErr := copyFileInPreparedDir(dstRoot, localEntries[li].Path, uint64(re.size), dstRoot, re.dirSlash, re.path, re.mode, re.modTime, aliasTracker)
+				cErr := copyFileInPreparedDir(dstRoot, localEntries[li].Path, uint64(re.size), re.crc, ErrChecksum, dstRoot, re.dirSlash, re.path, re.mode, re.modTime, aliasTracker)
 				if cErr != nil {
 					setSyncErr(cErr)
-					return
-				}
-				if crc != re.crc {
-					_ = dstRoot.Remove(filepath.FromSlash(re.path))
-					setSyncErr(ErrChecksum)
 					return
 				}
 			}
