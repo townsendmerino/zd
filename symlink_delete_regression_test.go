@@ -38,7 +38,7 @@ func wantSymlink(t *testing.T, link, target string) {
 		t.Errorf("symlink %s was removed: %v", link, err)
 		return
 	}
-	if got != target {
+	if filepath.ToSlash(got) != filepath.ToSlash(target) {
 		t.Errorf("symlink %s points to %q, want %q", link, got, target)
 	}
 }
