@@ -418,8 +418,8 @@ func WithWorkers(n int) Option { return func(c *config) { c.workers = n } }
 // WithMaxMemory bounds the maximum single-buffer / tree payload budget in bytes (defaults to 2 GiB on 64-bit).
 func WithMaxMemory(bytes int64) Option { return func(c *config) { c.maxMemory = bytes } }
 
-// WithMaxOutput bounds the total cumulative bytes written to disk by PatchDir or RunReceiver
-// (defaults to 16 * WithMaxMemory when unset or <= 0).
+// WithMaxOutput bounds the total cumulative bytes written to disk by PatchDir, RunReceiver, or SyncHTTPDir
+// (defaults to 128 * WithMaxMemory when unset or <= 0).
 func WithMaxOutput(bytes int64) Option { return func(c *config) { c.maxOutput = bytes } }
 
 // WithDelete removes extraneous destination files and directories during PatchDir, RunReceiver, SyncWire, SyncSSH, and SyncHTTPDir.

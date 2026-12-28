@@ -1017,6 +1017,7 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			writePaths = append(writePaths, p)
 		}
 		aliasedOverwrites := detectAliasedOverwrites(oldRoot, oldEntries, writePaths)
+		typeConflicts := detectTypeConflictOldEntries(oldRoot, oldEntries, wantDirs, wantFiles)
 		for oi, used := range referencedOld {
 			if !used {
 				continue
@@ -1026,6 +1027,7 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			wJob, exactOver := writerJobAtPath[p]
 			threatened := (cfg.deleteDst && !wantFiles[p]) ||
 				hasInPlaceObstruction(p) ||
+				typeConflicts[oi] ||
 				(exactOver && (rc > 1 || oldSoleJob[oi] != wJob)) ||
 				(!exactOver && aliasedOverwrites[oi])
 			if threatened && rc > 0 {

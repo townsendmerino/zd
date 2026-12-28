@@ -11,8 +11,9 @@ Every compressed sub-stream begins with `NumChunks: uvarint` (`0` for an empty 0
 - **Compressed (`codec = flags & 0x07` in `{1: quick (RawLen <= 2 MiB), 2: lz, 3: BWT+runs (BWT len < 16 MiB)}`, bit `0x80` reserved `0`; non-final sub-chunks `>= 4 KiB`):**
   ```text
   RawLen:  uvarint (1 .. 16 MiB)
-  Flags:   uint8   (bits 0..2 = codec; bit 3 = subFlagExe; bit 4 = subFlagDelta;
-                    bit 5 = subFlagWordDict [codec == 3 only]; bit 6 = subFlagLZP [codec == 3 only])
+  Flags:   uint8   (bits 0..2 = codec; bit 3 = subFlagExe [codec in {1,2}, mutually exclusive with subFlagDelta];
+                    bit 4 = subFlagDelta [codec in {1,2}]; bit 5 = subFlagWordDict [codec == 3 only, 1 <= MidLen <= RawLen];
+                    bit 6 = subFlagLZP [codec == 3 only, 1 <= LZPLen < (MidLen if subFlagWordDict else RawLen), LZPLen < 16 MiB])
   PayLen:  uvarint (byte length of Payload below)
   [if subFlagExe]:      nSpans uvarint + nSpans * {Arch uint8, Offset uvarint, Size uvarint}
   [if subFlagDelta]:    DeltaStride uint8
@@ -78,12 +79,12 @@ Magic: `"ZDD1\x00\x01"` (6 bytes).
 ```
 
 `meta` begins with `{NumOldEntries uvarint, BaseTreeSHA256_128[16], RefBaseContentSHA256_128[16], NumNewEntries uvarint}`, where `BaseTreeSHA256_128` hashes `{uint32 LE len(Path), uint32 LE Mode, uint64 LE Size, Path}` across all sorted base entries and `RefBaseContentSHA256_128` hashes `{uint32 LE OldIdx, uint32 LE OldCRC32C}` across all referenced non-empty base files (`ErrBaseMismatch` on mismatch), followed by `NumNewEntries` strictly sorted target records:
-- `2 (dEntrySameIdx)`: `{Kind=2, BaseIdxDelta zvarint}` — unchanged entry (`Path`, `Mode`, `ModTime`, `Size`, and content `CRC-32C` match sorted base entry `baseIdx`; `0` literal bytes).
+- `2 (dEntrySameIdx)`: `{Kind=2, BaseIdxDelta zvarint}` — unchanged entry (`baseIdx = prevSameIdx + BaseIdxDelta`, advancing `prevSameIdx = baseIdx + 1` from initial `0`; `Path`, `Mode`, `ModTime`, `Size`, and content `CRC-32C` match sorted base entry `baseIdx`; `0` literal bytes).
 - All other opcodes carry `{Kind uint8, PathLen uvarint, Path[PathLen], Mode uvarint, ModTimeUnix zvarint}` (where `Mode` encodes Go `io/fs.FileMode` permission and `fs.ModeDir` bits) followed by:
   - `0 (dEntryDir)`: directory (no additional fields).
   - `1 (dEntryEmpty)`: 0-byte regular file (no additional fields).
   - `3 (dEntryClone)`: `{BaseIdx uvarint}` — moved/copied/renamed duplicate of base entry `BaseIdx` (`0` literal bytes; verified via `RefBaseContentSHA256_128`).
-  - `4 (dEntryDelta)`: `{TargetSize uvarint, TargetCRC32C uint32 LE, BaseIdx uvarint, BaseCRC32C uint32 LE, DeltaFlags uint8, [OldSpans], [NewSpans], CtrlLen uvarint, ResMetaLen uvarint, ResValsLen uvarint, ExtraLen uvarint}`.
+  - `4 (dEntryDelta)`: `{TargetSize uvarint, TargetCRC32C uint32 LE, BaseIdx uvarint, BaseCRC32C uint32 LE, DeltaFlags uint8 (0x01=dDeltaOldExe, 0x02=dDeltaNewExe, 0x04=dDeltaTextEx; bits 3..7 reserved 0), [OldSpans], [NewSpans], CtrlLen uvarint, ResMetaLen uvarint (0 bytes in resMeta when ResMetaLen == 0), ResValsLen uvarint, ExtraLen uvarint}`.
   - `5 (dEntryNewT)` / `6 (dEntryNewB)`: `{TargetSize uvarint, TargetCRC32C uint32 LE}` — brand-new file stored solidly in `textEx` or `binEx`.
 
 ---
@@ -95,7 +96,7 @@ Handshake Magic: `"ZDS1\x00\x01"` (6 bytes). Framed packets carry `{RawLen uint3
 1. **Frame 1 (Receiver → Sender — Destination Tree Manifest):** `{Magic "ZDS1\x00\x01", NumOld uvarint}` followed by sorted entries `{PathLen uvarint, Path, Mode uvarint, ModTimeUnix zvarint, [if file: Size uvarint, SHA256_128[16]]}`.
 2. **Frame 2 (Sender → Receiver — Selective Signature Request):** `{NumReq uvarint, OldFileIdx[NumReq] uvarint}` requesting block signatures *only* for modified candidate base files (`>= 256 B`; unchanged files and cross-tree or intra-transfer clones require **zero** block signatures).
 3. **Frame 3 (Receiver → Sender — Adaptive FastCDC Signatures):** `{NumReq uvarint}` lists of `{NumSpans uvarint, Spans[{ChunkLen uvarint, SHA256_128[16]}]}` using normalized Gear-hash FastCDC (`1..128 KiB` target chunk size scaled by file size), implicitly assigning sequential `0`-based global `ChunkID`s.
-4. **Frame 4 (Sender → Receiver — `ZDS2\x00\x01` Target Manifest Header):** `{Magic "ZDS2\x00\x01", NumTargets uvarint}` sorted target instructions `{Op uint8, PathLen uvarint, Path[PathLen], Mode uvarint, ModTimeUnix zvarint}` followed by op-specific metadata: `wOpDir (0)`, `wOpEmpty (1)`, `wOpUnchanged (2)`, `wOpClone (3)` `{Size uvarint, CRC32C uint32 LE, OldIdx uvarint}`, `wOpRecipe (4)` `{Size uvarint, CRC32C uint32 LE}`, and `wOpSelfClone (5)` `{Size uvarint, CRC32C uint32 LE, DonorTargetIdx uvarint}` (`DonorTargetIdx < TargetIdx`, cloning duplicate new files locally for `0` wire bytes). *(Receivers remain backward-compatible with single-batch `ZDS1\x00\x01` recipe frames.)*
+4. **Frame 4 (Sender → Receiver — `ZDS2\x00\x01` Target Manifest Header):** `{Magic "ZDS2\x00\x01", NumTargets uvarint}` sorted target instructions `{Op uint8, PathLen uvarint, Path[PathLen], Mode uvarint, ModTimeUnix zvarint}` followed by op-specific metadata: `wOpDir (0)`, `wOpEmpty (1)`, `wOpUnchanged (2)`, `wOpClone (3)` `{Size uvarint, CRC32C uint32 LE, OldIdx uvarint}`, `wOpRecipe (4)` `{Size uvarint, CRC32C uint32 LE}`, and `wOpSelfClone (5)` `{Size uvarint, CRC32C uint32 LE, DonorTargetIdx uvarint}` (`DonorTargetIdx < TargetIdx`, cloning duplicate new files locally for `0` wire bytes). *(Receivers remain backward-compatible with legacy V1 Frame 4, which omits the `"ZDS2\x00\x01"` prefix—disambiguated because `'Z'=0x5A < 0x80` and `'D'=0x44 > 4`—and omits Frame 6 `"OK"`.)*
 5. **Frames 5..K (Sender → Receiver — Bounded `16 MiB` Streaming Batches):** Repeats `{batchCtrl, textLits, binLits}` frame triplets until a 1-byte EOF `batchCtrl` (`NumRecords = 0`), where each record encodes `{TargetIdx uvarint, WindowOff uvarint, WindowLen uvarint, IsFinal uint8, NumPieces uvarint, Pieces}` mixing `{tag=0, GlobalChunkID uvarint}` donor chunks with `{tag=1, TextLitLen uvarint}` and `{tag=2, BinLitLen uvarint}` literal runs.
 6. **Completion ACK Frame (Receiver → Sender):** `{Payload "OK"}` emitted after all target files, `wOpSelfClone`s, `--delete` prunes, and directory metadata updates commit cleanly on disk.
 
@@ -103,5 +104,5 @@ Handshake Magic: `"ZDS1\x00\x01"` (6 bytes). Framed packets carry `{RawLen uint3
 
 ## 4. Stateless HTTP `Range` Indexes (`ZDHI` & `ZDHD`)
 
-- **Single-File Sidecar (`.zdi`, Magic `"ZDHI\x00\x02"`):** `{Magic, RawIndexLen uvarint, CompressedSubStream}` where the uncompressed payload encodes `{Magic, FileSize uvarint, CRC32C uint32 LE, FullSHA256[32], CDCBits uint8, NumChunks uvarint, Chunks[{Len uvarint, SHA256_128[16]}]}`.
+- **Single-File Sidecar (`.zdi`, Magic `"ZDHI\x00\x02"`):** `{Magic, RawIndexLen uvarint, CompressedSubStream}` where the uncompressed payload encodes `{Magic, FileSize uvarint, CRC32C uint32 LE, FullSHA256[32], CDCBits uint8 (10..20), NumChunks uvarint, Chunks[{Len uvarint, SHA256_128[16]}]}`.
 - **Directory Manifest (`.zdmanifest`, Magic `"ZDHD\x00\x02"`):** `{Magic, RawManifestLen uvarint, CompressedSubStream}` where the uncompressed payload encodes `{Magic, NumEntries uvarint}` sorted tree entries `{PathLen, Path, Mode, ModTimeUnix, [if file: Size, CRC32C uint32 LE, SHA256_128[16], [if Size > 0: CDCBits uint8 (10..20), NumChunks uvarint, Chunks[{Len uvarint, SHA256_128[16]}]]]}`, enabling clients to reuse unchanged/relocated local chunks and coalesce missing byte intervals (`gap <= 2 KiB`, `span <= 8 MiB`) into bounded HTTP `Range` (`206 Partial Content`) requests against any static CDN or object store.

@@ -720,7 +720,7 @@ func SyncHTTPDir(baseURL, localDstDir string, opts ...Option) (HTTPStats, error)
 	remotes := make([]remoteEntry, int(nEntU))
 	var totExpected uint64
 	var totalRemoteChunksMem int64
-	maxExpected := uint64(cfg.maxMemory) * 2
+	maxExpected := cfg.effectiveMaxOutput()
 	pathValidator := newPathOrderValidator(int(nEntU), cfg.maxMemory)
 
 	for i := range remotes {
@@ -1029,21 +1029,7 @@ func SyncHTTPDir(baseURL, localDstDir string, opts ...Option) (HTTPStats, error)
 	}
 
 	// Determine if any donor file will be removed by type-conflict clearing or overwritten by a sibling task.
-	hasFileConflict := func(rel string) bool {
-		if wantDirs[rel] {
-			return true
-		}
-		for idx := 0; ; {
-			slash := strings.IndexByte(rel[idx:], '/')
-			if slash < 0 {
-				return false
-			}
-			if wantFiles[rel[:idx+slash]] {
-				return true
-			}
-			idx += slash + 1
-		}
-	}
+	typeConflicts := detectTypeConflictOldEntries(dstRoot, localEntries, wantDirs, wantFiles)
 
 	preloadDonors := make(map[int]bool)
 	for _, rIdx := range workIdxs {
@@ -1053,7 +1039,7 @@ func SyncHTTPDir(baseURL, localDstDir string, opts ...Option) (HTTPStats, error)
 		}
 		fk := fileDigestKey{size: uint64(re.size), crc: re.crc, digest: re.digest}
 		if li, okD := byDigest[fk]; okD {
-			if hasFileConflict(localEntries[li].Path) || (overwrittenLocal[li] && localEntries[li].Path != re.path) {
+			if typeConflicts[li] || (overwrittenLocal[li] && localEntries[li].Path != re.path) {
 				preloadDonors[li] = true
 			}
 			continue
@@ -1062,7 +1048,7 @@ func SyncHTTPDir(baseURL, localDstDir string, opts ...Option) (HTTPStats, error)
 			ck := chunkKey{len: rc.len, digest: rc.digest}
 			if cref, hit := localChunks[ck]; hit {
 				li := cref.fileIdx
-				if hasFileConflict(localEntries[li].Path) || (overwrittenLocal[li] && localEntries[li].Path != re.path) {
+				if typeConflicts[li] || (overwrittenLocal[li] && localEntries[li].Path != re.path) {
 					preloadDonors[li] = true
 				}
 			}

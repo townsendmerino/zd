@@ -828,6 +828,14 @@ func streamFastCDCFile64(root *os.Root, relPath string, expectedSize uint64, tar
 	}
 	defer f.Close()
 
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() || st.Size() != int64(expectedSize) {
+		return ErrBaseMismatch
+	}
+
 	avg := 1 << targetBits
 	minC := max(256, avg>>2)
 	maxC := avg << 2
@@ -862,14 +870,6 @@ func streamFastCDCFile64(root *os.Root, relPath string, expectedSize uint64, tar
 			pos = cut
 		}
 		return nil
-	}
-
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !st.Mode().IsRegular() || st.Size() != int64(expectedSize) {
-		return ErrBaseMismatch
 	}
 
 	var buf []byte
@@ -961,7 +961,7 @@ func targetCDCBitsForSize(sz uint64) uint {
 }
 
 func isInternalStagingRel(rel string) bool {
-	return rel == HTTPManifestName || strings.HasPrefix(rel, ".zd.donor.")
+	return strings.HasPrefix(rel, ".zd.donor.")
 }
 
 func randomTempName(dirSlash string) string {
@@ -984,8 +984,17 @@ type destAliasTracker struct {
 	createdDirsByPar   map[string][]string
 }
 
-func (t *destAliasTracker) isKnownFile(relPath string) bool {
-	return t != nil && t.knownExistingFiles[relPath]
+func (t *destAliasTracker) claimKnownFile(relPath string) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.knownExistingFiles[relPath] {
+		return false
+	}
+	delete(t.knownExistingFiles, relPath)
+	return true
 }
 
 func (t *destAliasTracker) checkOrRecordDir(root *os.Root, relDir string, st fs.FileInfo) error {
@@ -1114,6 +1123,101 @@ func detectAliasedOverwrites(dstRoot *os.Root, oldEntries []treeEntry, targetPat
 		}
 	}
 	return overwritten
+}
+
+// detectTypeConflictOldEntries returns a boolean slice marking every oldEntries[oi] regular file
+// in dstRoot that will be removed or obstructed by file<->directory type-conflict clearing,
+// including case-insensitive / Unicode-normalizing aliases on APFS and NTFS.
+func detectTypeConflictOldEntries(dstRoot *os.Root, oldEntries []treeEntry, wantDirs, wantFiles map[string]bool) []bool {
+	conflicted := make([]bool, len(oldEntries))
+	if len(oldEntries) == 0 {
+		return conflicted
+	}
+	keepDirs := buildKeepDirs(wantDirs, wantFiles)
+	seenOldDirs := make(map[string]bool, len(oldEntries)/4+4)
+	seenOldFiles := make(map[string]bool, len(oldEntries))
+	for i := range oldEntries {
+		if oldEntries[i].Mode.IsDir() {
+			seenOldDirs[oldEntries[i].Path] = true
+		} else {
+			seenOldFiles[oldEntries[i].Path] = true
+		}
+	}
+	missingKeepDirsByPar := make(map[string][]string)
+	for kd := range keepDirs {
+		if !seenOldDirs[kd] {
+			par := path.Dir(kd)
+			missingKeepDirsByPar[par] = append(missingKeepDirsByPar[par], kd)
+		}
+	}
+	missingWantFilesByPar := make(map[string][]string)
+	for wf := range wantFiles {
+		if !seenOldFiles[wf] {
+			par := path.Dir(wf)
+			missingWantFilesByPar[par] = append(missingWantFilesByPar[par], wf)
+		}
+	}
+
+	dirObstructedCache := make(map[string]bool)
+	isDirObstructedByFile := func(dirRel string) bool {
+		if res, cached := dirObstructedCache[dirRel]; cached {
+			return res
+		}
+		if wantFiles[dirRel] {
+			dirObstructedCache[dirRel] = true
+			return true
+		}
+		cands := missingWantFilesByPar[path.Dir(dirRel)]
+		if len(cands) > 0 {
+			if stD, err := dstRoot.Lstat(filepath.FromSlash(dirRel)); err == nil {
+				for _, wf := range cands {
+					if stW, wErr := dstRoot.Lstat(filepath.FromSlash(wf)); wErr == nil && os.SameFile(stD, stW) {
+						dirObstructedCache[dirRel] = true
+						return true
+					}
+				}
+			}
+		}
+		dirObstructedCache[dirRel] = false
+		return false
+	}
+
+	for oi := range oldEntries {
+		if oldEntries[oi].Mode.IsDir() {
+			continue
+		}
+		rel := oldEntries[oi].Path
+		if keepDirs[rel] {
+			conflicted[oi] = true
+			continue
+		}
+		for idx := 0; ; {
+			slash := strings.IndexByte(rel[idx:], '/')
+			if slash < 0 {
+				break
+			}
+			anc := rel[:idx+slash]
+			if isDirObstructedByFile(anc) {
+				conflicted[oi] = true
+				break
+			}
+			idx += slash + 1
+		}
+		if conflicted[oi] {
+			continue
+		}
+		if cands := missingKeepDirsByPar[path.Dir(rel)]; len(cands) > 0 {
+			if stF, err := dstRoot.Lstat(filepath.FromSlash(rel)); err == nil {
+				for _, kd := range cands {
+					if stK, kErr := dstRoot.Lstat(filepath.FromSlash(kd)); kErr == nil && os.SameFile(stF, stK) {
+						conflicted[oi] = true
+						break
+					}
+				}
+			}
+		}
+	}
+	return conflicted
 }
 
 // canonicalizeAliasesInRoot renames any pre-existing directory or regular file in root whose
@@ -1354,7 +1458,7 @@ func writeFileInPreparedDir(root *os.Root, dirSlash, relPath string, data []byte
 	}
 	dstNative := filepath.FromSlash(relPath)
 
-	if !tr.isKnownFile(relPath) {
+	if !tr.claimKnownFile(relPath) {
 		f, err := root.OpenFile(dstNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 		if err != nil && os.IsPermission(err) && dirSlash != "." && dirSlash != "" {
 			_ = root.Chmod(filepath.FromSlash(dirSlash), 0o755)
@@ -1479,7 +1583,7 @@ func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64,
 		perm = 0o644
 	}
 	dstNative := filepath.FromSlash(dstRel)
-	useDirectExcl := !tr.isKnownFile(dstRel)
+	useDirectExcl := !tr.claimKnownFile(dstRel)
 	writeTarget := dstNative
 	if !useDirectExcl {
 		writeTarget = filepath.FromSlash(randomTempName(dirSlash))
@@ -1719,19 +1823,41 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 		}
 		return false
 	}
+	obstructedDirs := make(map[string]bool)
 	for i := range items {
-		if items[i].isDir && deleteExtraneous && hasFileConflict(items[i].rel) {
+		if items[i].isDir && hasFileConflict(items[i].rel) {
+			obstructedDirs[items[i].rel] = true
+			if deleteExtraneous {
+				_ = root.Chmod(filepath.FromSlash(items[i].rel), 0o755)
+			}
+		}
+	}
+	hasObstructedAncestor := func(rel string) bool {
+		for idx := 0; ; {
+			slash := strings.IndexByte(rel[idx:], '/')
+			if slash < 0 {
+				return false
+			}
+			if obstructedDirs[rel[:idx+slash]] {
+				return true
+			}
+			idx += slash + 1
+		}
+	}
+	for i := range items {
+		if items[i].isDir && deleteExtraneous && hasObstructedAncestor(items[i].rel) {
 			_ = root.Chmod(filepath.FromSlash(items[i].rel), 0o755)
 		}
 	}
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
 		shouldRemove := false
+		inObstructedDir := hasObstructedAncestor(it.rel)
 		if !it.isDir && hasDirObstruction(it.rel) {
 			shouldRemove = true
-		} else if !it.isDir && deleteExtraneous && hasFileConflict(it.rel) && !wantFiles[it.rel] {
+		} else if !it.isDir && deleteExtraneous && (inObstructedDir || (hasFileConflict(it.rel) && !wantFiles[it.rel])) {
 			shouldRemove = true
-		} else if it.isDir && hasFileConflict(it.rel) {
+		} else if it.isDir && (obstructedDirs[it.rel] || (deleteExtraneous && inObstructedDir)) {
 			shouldRemove = true
 		}
 		if shouldRemove {
@@ -1739,8 +1865,15 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 			if parent != "." && parent != "" {
 				_ = root.Chmod(filepath.FromSlash(parent), 0o755)
 			}
-			if err := root.Remove(filepath.FromSlash(it.rel)); err != nil && !os.IsNotExist(err) {
-				return err
+			nat := filepath.FromSlash(it.rel)
+			if err := root.Remove(nat); err != nil && !os.IsNotExist(err) {
+				if !it.isDir {
+					_ = root.Chmod(nat, 0o666)
+					err = root.Remove(nat)
+				}
+				if err != nil && !os.IsNotExist(err) {
+					return err
+				}
 			}
 		}
 	}
@@ -1764,7 +1897,7 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 		if walkErr != nil {
 			return walkErr
 		}
-		if rel == "." || isInternalStagingRel(rel) {
+		if rel == "." || (!deleteExtraneous && isInternalStagingRel(rel)) {
 			return nil
 		}
 		isDir := d.IsDir()
@@ -1852,8 +1985,15 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 			if parent != "." && parent != "" {
 				_ = root.Chmod(filepath.FromSlash(parent), 0o755)
 			}
-			if err := root.Remove(filepath.FromSlash(it.rel)); err != nil && !os.IsNotExist(err) {
-				return err
+			nat := filepath.FromSlash(it.rel)
+			if err := root.Remove(nat); err != nil && !os.IsNotExist(err) {
+				if !it.isDir {
+					_ = root.Chmod(nat, 0o666)
+					err = root.Remove(nat)
+				}
+				if err != nil && !os.IsNotExist(err) {
+					return err
+				}
 			}
 		}
 	}

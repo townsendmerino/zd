@@ -92,10 +92,14 @@ jobs:
             GOOS="${pair%/*}" GOARCH="${pair#*/}" CGO_ENABLED=0 GOEXPERIMENT=simd go build -o /dev/null ./cmd/zd
           done
 
-      - name: Fuzz smoke (FuzzDiffPatch & FuzzPatchMalformed)
+      - name: Fuzz smoke (FuzzDiffPatch, FuzzPatchMalformed, FuzzDirPatchAndHTTPIndexMalformed, FuzzZDS2ReceiverMalformed)
+        env:
+          GOEXPERIMENT: simd
         run: |
           go test -run='^$' -fuzz='^FuzzDiffPatch$' -fuzztime=5s .
           go test -run='^$' -fuzz='^FuzzPatchMalformed$' -fuzztime=5s .
+          go test -run='^$' -fuzz='^FuzzDirPatchAndHTTPIndexMalformed$' -fuzztime=5s .
+          go test -run='^$' -fuzz='^FuzzZDS2ReceiverMalformed$' -fuzztime=5s .
 
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
