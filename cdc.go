@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -54,7 +55,7 @@ func digest128(b []byte) [16]byte {
 }
 
 func validateRelPath(p string) bool {
-	if p == "" || len(p) > 4096 || p[0] == '/' {
+	if p == "" || len(p) > 4096 || p[0] == '/' || !utf8.ValidString(p) {
 		return false
 	}
 	slashes := 0
