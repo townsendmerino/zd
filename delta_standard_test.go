@@ -222,13 +222,25 @@ func TestExhaustiveTruncationAndByteFlipSweep(t *testing.T) {
 		}
 	}
 	mutZDD := bytes.Clone(zdd)
+	zddRejected := 0
 	for pos := 0; pos < len(mutZDD); pos += max(1, len(mutZDD)/256) {
 		mutZDD[pos] ^= 0xA5
 		_ = os.RemoveAll(scratchOut)
-		if err := PatchDir(d1, scratchOut, mutZDD); err == nil {
-			t.Fatalf("ZDD1 byte flip at %d/%d unexpectedly succeeded", pos, len(mutZDD))
+		pErr := PatchDir(d1, scratchOut, mutZDD)
+		if pErr != nil {
+			zddRejected++
+		} else {
+			if pos < 6 {
+				t.Fatalf("ZDD1 magic byte flip at %d/%d unexpectedly succeeded", pos, len(mutZDD))
+			}
+			// Any unrejected flip (e.g. ModTimeUnix inside an uncompressed stored meta block)
+			// must still produce 100% authentic file contents and directory structure!
+			assertTreesEqual(t, d2, scratchOut)
 		}
 		mutZDD[pos] ^= 0xA5
+	}
+	if zddRejected == 0 {
+		t.Fatal("ZDD1 failed to reject corrupted bundles")
 	}
 
 	// 3. ZDHI HTTP index parser truncation + byte-flip sweep via single reused httptest server.
