@@ -25,6 +25,7 @@
   - [2. Binary Diff & Patch Memory Footprint (Peak RSS)](#2-binary-diff--patch-memory-footprint-peak-rss)
   - [3. Directory Sync & Stateless CDN Sync (vs. `rsync`)](#3-directory-sync--stateless-cdn-sync-vs-rsync)
   - [4. Release Directory Delta Bundles (vs. `tar + xdelta3`, `tar + zstd`)](#4-release-directory-delta-bundles-vs-tar--xdelta3-tar--zstd)
+  - [5. Real-World Cross-OS Scale Test (`24.32 GB` ML Workspace over OpenSSH)](#5-real-world-cross-os-scale-test-2432-gb-ml-workspace-over-openssh)
 - [Documentation](#documentation)
 - [License](#license)
 
@@ -32,7 +33,7 @@
 
 - **Zero external dependencies:** Pure Go standard library only (`CGO_ENABLED=0`), compiling cleanly across macOS, Linux, Windows, BSD, and 32-bit or big-endian architectures.
 - **Smaller & 17–33× faster than `bsdiff`, with 2.3–3.3× lower Peak RSS:** Replaces `bsdiff`'s single-threaded `17×` suffix sort with a 16-partition parallel 12-byte tag-filtered anchor index, `±32 KiB` L2 neighborhood table, zero-heap sampled ARM64/x86-64 branch pre-filtering, 64-bit SWAR zero-byte alignment scoring, and 5-stream sparse residual coding—beating `bsdiff` on **both** small and large compiled binaries while **`zd -1` applies patches at 1.86–2.27 GB/s** (`zd -2` at `138–349 MB/s`).
-- **Move- & refactor-aware directory deltas and sync:** Automatically clones renamed, moved, or swapped files across directories for **0 wire bytes**, pairs relocated *and* edited files via 8×-unrolled Gear-hash FastCDC chunk-overlap similarity, and compresses tree-wide residuals solidly.
+- **Move-, refactor-, & duplicate-aware directory deltas and multi-GiB streaming sync:** Automatically clones renamed, moved, swapped, or intra-transfer duplicate files across directories for **0 wire bytes**, pairs relocated *and* edited files via 8×-unrolled Gear-hash FastCDC chunk-overlap similarity, and streams multi-tens-of-GiB repositories (including `> 4 GiB` `.safetensors` / VM images) in bounded `16 MiB` batches (`~170–340 MiB` Peak RSS on a `24.3 GB` / `223k`-file workspace vs. `4.07 GiB` for `rsync -az`).
 - **Two production remote sync modes:**
   1. **OpenSSH 2-RTT push & pull (`zd sync local/ user@host:/srv/app`):** Up to **3.3× faster** and **1.4–1.8× smaller** on incremental release trees (up to **7× smaller** on heavy package refactors) than `rsync -az`.
   2. **Stateless HTTP/HTTPS `Range` sync (`zd sync https://cdn.example.com/release/ ./local`):** `zsync`-style static CDN/S3 sync using compact `.zdi` / `.zdmanifest` sidecars—no custom server daemon required.
@@ -79,7 +80,7 @@ scoop install zd
 |---|---|---|
 | **Single-File Patch (`ZDP1`)** | Zero-heap sampled bijective ARM64 (`B`/`BL`/`ADRP`) & x86-64 (`E8`/`E9`) branch target filtering · 16-partition parallel 12-byte tag-packed anchor index + `±32 KiB` 2-way 6-byte L2 table · SWAR 8-byte zero-count scoring (`equalBytes64`) · LPT-scheduled 5-stream sparse residual coding (`quick` at `-1`, 16-lane rANS `lz` / SA-IS `BWT+runs` at `-2`/`-3`) | Self-updating CLI/desktop/server binaries, container layer or VM image deltas, firmware OTA patches |
 | **Directory Bundle (`ZDD1`)** | Sorted metadata with `SHA-256-128` base-tree & base-content verification · `0`-byte cross-tree move/copy cloning · FastCDC chunk-overlap similarity auto-pairing · solid tree-wide residual & separated text/binary literal streams | Multi-file SDK, game, or release upgrade bundles without `tar` re-transmission bloat |
-| **2-RTT Wire / SSH Sync (`ZDS1`)** | Streaming `SHA-256-128` receiver manifest · cross-tree move/swap cloning · selective 8×-unrolled adaptive FastCDC (`1..8 KiB`) signatures *only* for modified files · `ReadAt` donor assembly & solid multi-lane delta framing | Fast `rsync` replacement over OpenSSH (`[user@]host:path`, IPv6 `[user@][::1]:/path`, `-e <rsh>`) or custom `net.Conn` / stdio pipes |
+| **2-Party Wire / SSH Sync (`ZDS1` / `ZDS2`)** | Streaming `SHA-256-128` receiver manifest · cross-tree & intra-transfer (`wOpSelfClone`) `0`-byte duplicate cloning · selective 8×-unrolled adaptive FastCDC (`1..128 KiB`) signatures *only* for modified files · bounded `16 MiB` streaming batches with `ReadAt` / zero-copy donor staging & completion ACKs | Fast `rsync` replacement over OpenSSH (`[user@]host:path`, IPv6 `[user@][::1]:/path`, `-e <rsh>`) or custom `net.Conn` / stdio pipes — from small source trees to `25+ GB` ML/monorepo workspaces |
 | **Stateless HTTP `Range` (`ZDHI` / `ZDHD`)** | Static `.zdi` (full SHA-256) and `.zdmanifest` FastCDC indexes · coalesced multi-connection HTTP `206 Partial Content` byte-range fetching · single-flight `200 OK` fallback | Updating clients or servers directly from static S3, GCS, Cloudflare R2, or Nginx/CDN buckets |
 
 ---
@@ -259,11 +260,27 @@ Measured via `/usr/bin/time -l` on a **25.86 MiB → 26.11 MiB** ARM64 Go compil
 | **Go `src` Refactor** (`29.14 MB`, 3,287 files) | **4.92 KB** (`0.31s`) | **4.14 KB** (`0.33s`) | **4.08 KB** (`0.32s`) | 11.34 KB (`2.02s`) | 20.04 KB (`11.77s`) |
 | **Mixed SDK Release** (`43.12 MB`, 1,729 files) | **7,120 KB** (`0.49s`) | **6,717 KB** (`1.02s`) | **6,695 KB** (`1.48s`) | 7,770 KB (`4.06s`) | 7,233 KB (`24.56s`) |
 
+### 5. Real-World Cross-OS Scale Test (`24.32 GB` ML Workspace over OpenSSH)
+
+End-to-end LAN OpenSSH round-trip of a full **`24.32 GB`** (`24,315,360,488` B) [`goinfer`](https://github.com/townsendmerino/goinfer) development workspace (**`223,005` regular files, `11,026` directories**, including `.git` packfiles, multiple local worktrees, and **`4.25 GB` `.safetensors` model weights**) between **macOS Apple M1 Pro (`darwin/arm64` NEON, APFS)** and **Nobara Linux (`linux/amd64` AVX2, ext4)** — every file and permission bit verified bit-for-bit via parallel full-tree `SHA-256`:
+
+- **Cold Push (`macOS → Linux`, `24.32 GB`, `223,005` files via `zd sync -1`):**
+  - Sent **`8.18 GB` (`33.65%` — `2.97×` wire reduction on a cold copy)** in **`4m 57.9s`**, automatically cloning **`84,396` duplicate files across worktrees (`0` wire bytes via `wOpSelfClone`)** while peaking at just **`261.8 MiB` RSS** on macOS and **`170.9 MiB` RSS** on Linux.
+- **Cold Multi-GiB Weight Pull (`Linux → macOS`, `4.30 GB` `decoder/` subtree incl. `4.25 GB` `model.safetensors` via `zd sync -1`):**
+  - Transferred in **`46.9s` (`91.8 MB/s` effective over OpenSSH)**, compressing `.safetensors` weights to **`2.63 GB` (`61.2%`)** on the wire with **`135.8 MiB` Peak RSS**.
+- **Incremental `24.32 GB` Round-Trip Pull (`Linux → macOS`, `223,013` files — Head-to-Head vs. `rsync -az`):**
+  - Applied a `4 KiB` fine-tune delta at offset **`2.5 GiB`** inside the **`4.25 GB` `model.safetensors`** file, relocated directory `chat/` → `chat_v2/` (`140` files), edited `20` `.go` files, and added `8` new JSON files:
+
+| Tool (`Linux → macOS` over OpenSSH) | Wall Time | Downloaded (`rx`) | Total Wire (`tx + rx`) | Receiver Peak RSS | Integrity & Move Handling |
+|---|---:|---:|---:|---:|---|
+| **`zd sync -2 --delete`** | **`65.8s`** | **`3.48 MiB`** | `11.42 MiB` (`0.049%`) | **`338.1 MiB`** | **Full `SHA-256-128` + `CRC-32C` across all `223,013` files** · `140` moved files cloned for **`0` wire bytes** |
+| `rsync -az --no-links --delete` | `70.8s` | `9.90 MiB` (`2.84×` more) | `10.34 MiB` (`0.045%`) | `4,163.3 MiB` (`12.3×` more) | `mtime + size` heuristic only · re-transmitted moved `chat_v2/` files & paged `4.25 GB` basis file into RSS |
+
 ---
 
 ## Documentation
 
-- **Wire & File Format Specification:** [`docs/FORMAT.md`](docs/FORMAT.md) (`ZDP1`, `ZDD1`, `ZDS1`, `ZDHI`, `ZDHD`)
+- **Wire & File Format Specification:** [`docs/FORMAT.md`](docs/FORMAT.md) (`ZDP1`, `ZDD1`, `ZDS1` / `ZDS2`, `ZDHI`, `ZDHD`)
 - **Security Policy & Threat Model:** [`SECURITY.md`](SECURITY.md)
 - **Release Notes:** [`CHANGELOG.md`](CHANGELOG.md)
 - **API Reference:** [`pkg.go.dev/github.com/townsendmerino/zd`](https://pkg.go.dev/github.com/townsendmerino/zd)

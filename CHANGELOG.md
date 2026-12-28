@@ -4,6 +4,19 @@ All notable changes to `zd` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.1.2] - 2026-12-27
+
+Multi-tens-of-GiB streaming synchronization, intra-transfer `0`-byte duplicate cloning, `O(1)` directory alias canonicalization, and 4-panel Pareto visualization release.
+
+### Added & Improved
+- **Bounded `16 MiB` Streaming Sync for Multi-GiB Repositories & `> 4 GiB` Files (`sync.go`, `cdc.go`, `codec.go`, `docs/FORMAT.md`):**
+  - Extended 2-party wire/SSH sync with `ZDS2\x00\x01` streaming batch framing (retaining backward-compatible `ZDS1\x00\x01` receiver support), 64-bit file offsets (`streamFastCDCFile64`), sliding-window FastCDC cuts (`splitFastCDCStream`), adaptive `1..128 KiB` FastCDC chunks, zero-copy root-level staging (`.zd.donor.*`) with automatic error rollback for overwritten multi-GiB donor files, and final receiver completion ACKs so `SyncSSH` waits for large remote disk commits without premature timeouts.
+  - Added **intra-transfer `0`-byte duplicate cloning (`wOpSelfClone`)**, deduplicating identical new files across subdirectories/worktrees even on a cold initial sync (`24.32 GB` / `223,005`-file cross-OS macOS ARM64 ↔ Linux x86_64 workspace cold-pushed in **`8.18 GB` wire bytes (`33.65%`)** with **`84,396` `0`-byte clones** at **`261.8 MiB` Mac / `170.9 MiB` Linux Peak RSS**, and incrementally synced faster than `mtime`-only `rsync -az` with **`2.84×` fewer downloaded bytes** and **`12.3×` lower Peak RSS**).
+- **`O(1)` Cached Destination Alias & Conflict Canonicalization (`cdc.go`):**
+  - Cached parent `fs.ReadDir` scans in `canonicalizeAliasesInRoot` (with a 1-`ReadDir` empty-destination fast path) and indexed missing wanted paths by parent directory in `clearTypeConflictsInRoot`, `pruneDestinationRoot`, and `detectAliasedOverwrites`, eliminating redundant `Lstat` syscalls on canonical trees while preserving APFS/NTFS case-only and Unicode `NFC`/`NFD` rename safety.
+- **Documentation & Benchmarks (`docs/pareto.svg`, `README.md`):**
+  - Split `docs/pareto.svg` into a `2×2` 4-panel apples-to-apples Pareto grid (Single-File Binary Patch, Known-Base Directory Delta Bundles, Blind Remote & CDN Directory Sync, and Binary Diff Peak RSS Memory Pareto) and added the `24.32 GB` cross-OS OpenSSH benchmark case study.
+
 ## [v0.1.1] - 2026-12-27
 
 100% wire-compatible safety, memory-footprint, and throughput release addressing all findings from independent Anthropic Claude Sonnet & Claude Opus engineering and security audits (`ZDP1`, `ZDD1`, `ZDS1`, `.zdi`, and `.zdmanifest` formats unchanged).
