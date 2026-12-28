@@ -131,6 +131,9 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 	if err != nil {
 		return err
 	}
+	if len(oldEntries) > 1<<20 {
+		return ErrLimitExceeded
+	}
 
 	man := make([]byte, 0, len(oldEntries)*40+16)
 	man = append(man, syncWireMagic...)
@@ -313,7 +316,17 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 	}
 	tasks := make([]applyTask, int(nTgtU))
 	tCur, bCur := 0, 0
-	pathValidator := newPathOrderValidator(int(nTgtU))
+	var totalPiecesMem int64
+	var totalOutputBytes uint64
+	maxOut := cfg.effectiveMaxOutput()
+	pathValidator := newPathOrderValidator(int(nTgtU), cfg.maxMemory)
+
+	oldExistFile := make(map[string]int, len(oldEntries))
+	for oi := range oldEntries {
+		if !oldEntries[oi].Mode.IsDir() {
+			oldExistFile[oldEntries[oi].Path] = oi
+		}
+	}
 
 	for i := range tasks {
 		if i&255 == 0 {
@@ -332,7 +345,7 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 		}
 		relP := string(recipeBuf[dp2 : dp2+int(pLenU)])
 		if !pathValidator.Add(relP, op == wOpDir) {
-			return ErrCorrupt
+			return pathValidator.Err()
 		}
 		dp = dp2 + int(pLenU)
 		modeU, dp3, okM := readUvar(recipeBuf, dp)
@@ -357,6 +370,9 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 				stats.FilesNew++
 			}
 		case wOpUnchanged:
+			if _, exists := oldExistFile[relP]; !exists {
+				return ErrCorrupt
+			}
 			if stats != nil {
 				stats.FilesUnchanged++
 			}
@@ -368,9 +384,10 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 			if !okS || dp5+4 > len(recipeBuf) {
 				return ErrCorrupt
 			}
-			if szU > uint64(cfg.maxMemory) {
+			if szU > uint64(cfg.maxMemory) || szU > maxOut-totalOutputBytes {
 				return ErrLimitExceeded
 			}
+			totalOutputBytes += szU
 			tk.size = int(szU)
 			tk.crc = binary.LittleEndian.Uint32(recipeBuf[dp5 : dp5+4])
 			dp = dp5 + 4
@@ -385,15 +402,20 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 			if !okS || dp5+4 > len(recipeBuf) {
 				return ErrCorrupt
 			}
-			if szU > uint64(cfg.maxMemory) {
+			if szU > uint64(cfg.maxMemory) || szU > maxOut-totalOutputBytes {
 				return ErrLimitExceeded
 			}
+			totalOutputBytes += szU
 			tk.size = int(szU)
 			tk.crc = binary.LittleEndian.Uint32(recipeBuf[dp5 : dp5+4])
 			dp = dp5 + 4
 			nPiecesU, dp6, okN := readUvar(recipeBuf, dp)
 			if !okN || nPiecesU > 1<<20 || nPiecesU > uint64((len(recipeBuf)-dp6)/2+1) {
 				return ErrCorrupt
+			}
+			totalPiecesMem += int64(nPiecesU) * 40
+			if int64(nTgtU)*160+totalPiecesMem > cfg.maxMemory {
+				return ErrLimitExceeded
 			}
 			dp = dp6
 			pieces := make([]pieceSpec, int(nPiecesU))
@@ -413,7 +435,7 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 					}
 					dp = dp7
 					cl := allChunks[int(cidU)]
-					if cl.len > tk.size-sumLen {
+					if cl.len <= 0 || cl.len > tk.size-sumLen {
 						return ErrCorrupt
 					}
 					pieces[pIdx] = pieceSpec{isOld: true, chunkID: int(cidU), litLen: cl.len}
@@ -421,7 +443,7 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 					hadOldPiece = true
 				case 1:
 					lU, dp7, okL := readUvar(recipeBuf, dp)
-					if !okL || lU > uint64(len(textLits)-tCur) || int(lU) > tk.size-sumLen {
+					if !okL || lU == 0 || lU > uint64(len(textLits)-tCur) || int(lU) > tk.size-sumLen {
 						return ErrCorrupt
 					}
 					dp = dp7
@@ -430,7 +452,7 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 					sumLen += int(lU)
 				case 2:
 					lU, dp7, okL := readUvar(recipeBuf, dp)
-					if !okL || lU > uint64(len(binLits)-bCur) || int(lU) > tk.size-sumLen {
+					if !okL || lU == 0 || lU > uint64(len(binLits)-bCur) || int(lU) > tk.size-sumLen {
 						return ErrCorrupt
 					}
 					dp = dp7
@@ -475,9 +497,9 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 
 	wantDirs := make(map[string]bool, len(tasks))
 	wantFiles := make(map[string]bool, len(tasks))
-	overwrittenOld := make([]bool, len(oldEntries))
 	var dirTasks []applyTask
 	var fileTaskIdxs []int
+	var writeTargetPaths []string
 	var dirsToPrepare []string
 	seenPrepDir := make(map[string]struct{}, len(tasks)/4+8)
 	addPrepDir := func(d string) {
@@ -500,15 +522,14 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 			if tasks[i].op != wOpUnchanged {
 				addPrepDir(tasks[i].dirSlash)
 				fileTaskIdxs = append(fileTaskIdxs, i)
-				if oi, okP := oldByPath[tasks[i].path]; okP {
-					overwrittenOld[oi] = true
-				}
+				writeTargetPaths = append(writeTargetPaths, tasks[i].path)
 			} else if oi, okP := oldByPath[tasks[i].path]; okP && oldEntries[oi].ModTime != tasks[i].modTime {
 				mt := time.Unix(tasks[i].modTime, 0).UTC()
 				_ = dstRoot.Chtimes(filepath.FromSlash(tasks[i].path), mt, mt)
 			}
 		}
 	}
+	overwrittenOld := detectAliasedOverwrites(dstRoot, oldEntries, writeTargetPaths)
 
 	hasFileConflict := func(rel string) bool {
 		if wantDirs[rel] {
@@ -565,57 +586,69 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 	if err := clearTypeConflictsInRoot(dstRoot, wantDirs, wantFiles, cfg.deleteDst); err != nil {
 		return err
 	}
-	if err := prepareDirsInRoot(dstRoot, dirsToPrepare); err != nil {
+	aliasTracker, err := canonicalizeAliasesInRoot(dstRoot, wantDirs, wantFiles)
+	if err != nil {
+		return err
+	}
+	if err := prepareDirsInRoot(dstRoot, dirsToPrepare, aliasTracker); err != nil {
 		return err
 	}
 
 	var applyFE firstErr
-	var activeBytes atomic.Int64
-	activeBytes.Store(int64(preloadedBudget))
+	memSem := newMemLimiter(cfg.maxMemory)
+	if preloadedBudget > 0 && !memSem.Reserve(int64(preloadedBudget)) {
+		return ErrLimitExceeded
+	}
+	setApplyErr := func(err error) {
+		if err != nil {
+			applyFE.Set(err)
+			memSem.Abort()
+		}
+	}
 
 	runTask := func(tIdx int) {
 		if err := cfg.ctxErr(); err != nil {
-			applyFE.Set(err)
+			setApplyErr(err)
 			return
 		}
 		tk := &tasks[tIdx]
 		var out []byte
-		allocated := false
+		var releaseMem func()
 		switch tk.op {
 		case wOpEmpty:
-			out = nil
+			if err := writeFileInPreparedDir(dstRoot, tk.dirSlash, tk.path, nil, tk.mode, tk.modTime, aliasTracker); err != nil {
+				setApplyErr(err)
+			}
+			return
 		case wOpClone:
 			if pre, okC := baseBytesCache[tk.oldIdx]; okC {
-				out = pre
-			} else {
-				if activeBytes.Add(int64(tk.size)) > cfg.maxMemory {
-					activeBytes.Add(-int64(tk.size))
-					applyFE.Set(ErrLimitExceeded)
+				if len(pre) != tk.size || crc32c(pre) != tk.crc {
+					setApplyErr(ErrChecksum)
 					return
 				}
-				allocated = true
-				var rErr error
-				out, rErr = readFileInRoot(dstRoot, oldEntries[tk.oldIdx].Path, uint64(tk.size))
-				if rErr != nil {
-					activeBytes.Add(-int64(tk.size))
-					applyFE.Set(rErr)
-					return
+				if err := writeFileInPreparedDir(dstRoot, tk.dirSlash, tk.path, pre, tk.mode, tk.modTime, aliasTracker); err != nil {
+					setApplyErr(err)
 				}
-			}
-			if len(out) != tk.size || crc32c(out) != tk.crc {
-				if allocated {
-					activeBytes.Add(-int64(tk.size))
-				}
-				applyFE.Set(ErrChecksum)
 				return
 			}
+			crc, cErr := copyFileInPreparedDir(dstRoot, oldEntries[tk.oldIdx].Path, uint64(tk.size), dstRoot, tk.dirSlash, tk.path, tk.mode, tk.modTime, aliasTracker)
+			if cErr != nil {
+				setApplyErr(cErr)
+				return
+			}
+			if crc != tk.crc {
+				_ = dstRoot.Remove(filepath.FromSlash(tk.path))
+				setApplyErr(ErrChecksum)
+				return
+			}
+			return
 		case wOpRecipe:
-			if activeBytes.Add(int64(tk.size)) > cfg.maxMemory {
-				activeBytes.Add(-int64(tk.size))
-				applyFE.Set(ErrLimitExceeded)
+			var aErr error
+			releaseMem, aErr = memSem.Acquire(cfg.ctx, int64(tk.size))
+			if aErr != nil {
+				setApplyErr(aErr)
 				return
 			}
-			allocated = true
 			out = make([]byte, tk.size)
 
 			type diskSpan struct {
@@ -653,31 +686,31 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 			for oi, spans := range diskSpans {
 				f, oErr := dstRoot.Open(filepath.FromSlash(oldEntries[oi].Path))
 				if oErr != nil {
-					activeBytes.Add(-int64(tk.size))
-					applyFE.Set(oErr)
+					releaseMem()
+					setApplyErr(oErr)
 					return
 				}
 				for _, sp := range spans {
 					if _, rErr := f.ReadAt(out[sp.dstOff:sp.dstOff+sp.length], int64(sp.srcOff)); rErr != nil {
 						_ = f.Close()
-						activeBytes.Add(-int64(tk.size))
-						applyFE.Set(rErr)
+						releaseMem()
+						setApplyErr(rErr)
 						return
 					}
 				}
 				_ = f.Close()
 			}
 			if crc32c(out) != tk.crc {
-				activeBytes.Add(-int64(tk.size))
-				applyFE.Set(ErrChecksum)
+				releaseMem()
+				setApplyErr(ErrChecksum)
 				return
 			}
 		}
-		if allocated {
-			defer activeBytes.Add(-int64(tk.size))
+		if releaseMem != nil {
+			defer releaseMem()
 		}
-		if err := writeFileInPreparedDir(dstRoot, tk.dirSlash, tk.path, out, tk.mode, tk.modTime); err != nil {
-			applyFE.Set(err)
+		if err := writeFileInPreparedDir(dstRoot, tk.dirSlash, tk.path, out, tk.mode, tk.modTime, aliasTracker); err != nil {
+			setApplyErr(err)
 			return
 		}
 	}
@@ -767,6 +800,9 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 	}
 	if scanErr != nil {
 		return scanErr
+	}
+	if len(newEntries) > 1<<20 {
+		return ErrLimitExceeded
 	}
 	if err := cfg.ctxErr(); err != nil {
 		return err
@@ -1103,8 +1139,21 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 		}
 	}
 
+	var totalTextLit, totalBinLit int
+	for i := range plans {
+		for _, pc := range plans[i].pieces {
+			if !pc.isOld {
+				if pc.fromText {
+					totalTextLit += len(pc.data)
+				} else {
+					totalBinLit += len(pc.data)
+				}
+			}
+		}
+	}
 	recipeBuf := make([]byte, 0, len(newEntries)*32+16)
-	var textLits, binLits []byte
+	textLits := make([]byte, 0, totalTextLit)
+	binLits := make([]byte, 0, totalBinLit)
 	recipeBuf = putUvar(recipeBuf, uint64(len(newEntries)))
 	for i := range newEntries {
 		ne := &newEntries[i]

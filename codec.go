@@ -5,6 +5,7 @@ package zd
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -94,6 +96,106 @@ func (e *firstErr) Err() error {
 	return e.err
 }
 
+// memLimiter coordinates concurrent worker memory allocations under a shared WithMaxMemory budget,
+// blocking workers when sibling tasks temporarily hold memory and failing with ErrLimitExceeded
+// only when a single item exceeds the total available budget.
+type memLimiter struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	limit   int64
+	used    int64
+	aborted bool
+}
+
+func newMemLimiter(limit int64) *memLimiter {
+	if limit <= 0 {
+		limit = defaultMaxMemory
+	}
+	l := &memLimiter{limit: limit}
+	l.cond = sync.NewCond(&l.mu)
+	return l
+}
+
+func (l *memLimiter) Reserve(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if n > l.limit || l.used > l.limit-n {
+		return false
+	}
+	l.used += n
+	return true
+}
+
+func (l *memLimiter) Abort() {
+	l.mu.Lock()
+	l.aborted = true
+	l.cond.Broadcast()
+	l.mu.Unlock()
+}
+
+func (l *memLimiter) Acquire(ctx context.Context, n int64) (func(), error) {
+	if n <= 0 {
+		return func() {}, nil
+	}
+	l.mu.Lock()
+	if n > l.limit {
+		l.mu.Unlock()
+		return nil, ErrLimitExceeded
+	}
+	var stop func() bool
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			l.mu.Unlock()
+			return nil, err
+		}
+		stop = context.AfterFunc(ctx, func() {
+			l.mu.Lock()
+			l.cond.Broadcast()
+			l.mu.Unlock()
+		})
+	}
+	for !l.aborted && l.used+n > l.limit {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				l.mu.Unlock()
+				if stop != nil {
+					stop()
+				}
+				return nil, err
+			}
+		}
+		l.cond.Wait()
+	}
+	if stop != nil {
+		stop()
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			l.mu.Unlock()
+			return nil, err
+		}
+	}
+	if l.aborted {
+		l.mu.Unlock()
+		return nil, context.Canceled
+	}
+	l.used += n
+	l.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			l.used -= n
+			l.cond.Broadcast()
+			l.mu.Unlock()
+		})
+	}, nil
+}
+
 // pathOrderValidator enforces strictly increasing lexicographical paths and rejects
 // file/directory ancestor collisions (including case-folded collisions on case-insensitive
 // destination roots) in untrusted manifests before any disk writes occur.
@@ -101,6 +203,9 @@ type pathOrderValidator struct {
 	prev             string
 	hasPrev          bool
 	hasCaseCollision bool
+	exceeded         bool
+	memUsed          int64
+	memLimit         int64
 	nonDirs          map[string]struct{}
 	allPaths         map[string]struct{}
 	lowerNonDirs     map[string]struct{}
@@ -108,14 +213,38 @@ type pathOrderValidator struct {
 	canonDir         map[string]string
 }
 
-func newPathOrderValidator(capHint int) pathOrderValidator {
+func newPathOrderValidator(capHint int, maxMem ...int64) pathOrderValidator {
+	limit := int64(defaultMaxMemory)
+	if len(maxMem) > 0 && maxMem[0] > 0 {
+		limit = maxMem[0]
+	}
+	if capHint > 4096 {
+		capHint = 4096
+	}
 	return pathOrderValidator{
+		memLimit:     limit,
 		nonDirs:      make(map[string]struct{}, capHint),
 		allPaths:     make(map[string]struct{}, capHint),
 		lowerNonDirs: make(map[string]struct{}, capHint),
 		lowerAll:     make(map[string]struct{}, capHint),
 		canonDir:     make(map[string]string, capHint/2+4),
 	}
+}
+
+func (v *pathOrderValidator) charge(bytes int64) bool {
+	if bytes > v.memLimit-v.memUsed {
+		v.exceeded = true
+		return false
+	}
+	v.memUsed += bytes
+	return true
+}
+
+func (v *pathOrderValidator) Err() error {
+	if v.exceeded {
+		return ErrLimitExceeded
+	}
+	return ErrCorrupt
 }
 
 func (v *pathOrderValidator) Add(relPath string, isDir bool) bool {
@@ -128,27 +257,43 @@ func (v *pathOrderValidator) Add(relPath string, isDir bool) bool {
 	v.prev = relPath
 	v.hasPrev = true
 
+	var lowRel string
+	if !v.hasCaseCollision {
+		lowRel = strings.ToLower(relPath)
+		if !v.charge(int64(len(lowRel))*2 + 128) {
+			return false
+		}
+	} else if !v.charge(int64(len(relPath)) + 64) {
+		return false
+	}
+
 	// Ensure no ancestor prefix was previously declared as a non-directory file.
 	for idx := 0; ; {
 		slash := strings.IndexByte(relPath[idx:], '/')
 		if slash < 0 {
 			break
 		}
-		prefix := relPath[:idx+slash]
+		end := idx + slash
+		prefix := relPath[:end]
 		if _, isFile := v.nonDirs[prefix]; isFile {
 			return false
 		}
 		if !v.hasCaseCollision {
-			lowPref := strings.ToLower(prefix)
+			lowPref := lowRel[:end]
 			if _, isLowFile := v.lowerNonDirs[lowPref]; isLowFile {
 				v.hasCaseCollision = true
-			} else if prevExact, ok := v.canonDir[lowPref]; ok && prevExact != prefix {
-				v.hasCaseCollision = true
+			} else if prevExact, ok := v.canonDir[lowPref]; ok {
+				if prevExact != prefix {
+					v.hasCaseCollision = true
+				}
 			} else {
+				if !v.charge(64) {
+					return false
+				}
 				v.canonDir[lowPref] = prefix
 			}
 		}
-		idx += slash + 1
+		idx = end + 1
 	}
 	if isDir {
 		if _, exists := v.allPaths[relPath]; exists {
@@ -160,13 +305,12 @@ func (v *pathOrderValidator) Add(relPath string, isDir bool) bool {
 	v.allPaths[relPath] = struct{}{}
 
 	if !v.hasCaseCollision {
-		lowRel := strings.ToLower(relPath)
 		if _, exists := v.lowerAll[lowRel]; exists {
 			v.hasCaseCollision = true
 		} else if isDir {
 			if prevExact, ok := v.canonDir[lowRel]; ok && prevExact != relPath {
 				v.hasCaseCollision = true
-			} else {
+			} else if !ok {
 				v.canonDir[lowRel] = relPath
 			}
 		} else {
@@ -199,6 +343,7 @@ type config struct {
 	level       int
 	workers     int
 	maxMemory   int64
+	maxOutput   int64
 	deleteDst   bool
 	remoteShell string
 	remoteBin   string
@@ -244,6 +389,16 @@ func applyOptions(opts []Option) config {
 	return cfg
 }
 
+func (c *config) effectiveMaxOutput() uint64 {
+	if c.maxOutput > 0 {
+		return uint64(c.maxOutput)
+	}
+	if uint64(c.maxMemory) > math.MaxUint64/16 {
+		return math.MaxUint64
+	}
+	return uint64(c.maxMemory) * 16
+}
+
 func (c *config) ctxErr() error {
 	if c.ctx == nil {
 		return nil
@@ -262,6 +417,10 @@ func WithWorkers(n int) Option { return func(c *config) { c.workers = n } }
 
 // WithMaxMemory bounds the maximum single-buffer / tree payload budget in bytes (defaults to 2 GiB on 64-bit).
 func WithMaxMemory(bytes int64) Option { return func(c *config) { c.maxMemory = bytes } }
+
+// WithMaxOutput bounds the total cumulative bytes written to disk by PatchDir or RunReceiver
+// (defaults to 16 * WithMaxMemory when unset or <= 0).
+func WithMaxOutput(bytes int64) Option { return func(c *config) { c.maxOutput = bytes } }
 
 // WithDelete removes extraneous destination files and directories during PatchDir, RunReceiver, SyncWire, SyncSSH, and SyncHTTPDir.
 func WithDelete(enable bool) Option { return func(c *config) { c.deleteDst = enable } }
@@ -310,7 +469,7 @@ func releaseCodecWS(ws *codecWS) {
 	ws.lzWS.Trim(maxPoolRetain)
 	ws.runWS.Trim(maxPoolRetain)
 	ws.bwtWS.Trim(maxPoolRetain)
-	if cap(ws.u32Arena) > (10<<20)/4 {
+	if cap(ws.u32Arena) > (20<<20)/4 {
 		ws.u32Arena = nil
 	}
 	if cap(ws.filtBuf) > maxPoolRetain {
@@ -422,16 +581,9 @@ func compressStreams(specs []rawStreamSpec, level int, workers int, donatedU32 [
 		return outStreams, nil
 	}
 
-	// Insertion-sort jobs descending by chunk size (LPT) so largest chunks start first.
-	for i := 1; i < len(jobs); i++ {
-		cur := jobs[i]
-		j := i - 1
-		for j >= 0 && jobs[j].size < cur.size {
-			jobs[j+1] = jobs[j]
-			j--
-		}
-		jobs[j+1] = cur
-	}
+	slices.SortStableFunc(jobs, func(a, b chunkJob) int {
+		return cmp.Compare(b.size, a.size)
+	})
 
 	runJob := func(jb chunkJob, ws *codecWS) {
 		sp := &specs[jb.sIdx]
@@ -806,7 +958,7 @@ func decodeSpans(src []byte, pos int, rawLen uint64) ([]exe.CodeSpan, int, bool)
 		p++
 		off, p2, ok1 := readUvar(src, p)
 		sz, p3, ok2 := readUvar(src, p2)
-		if !ok1 || !ok2 || off > (1<<31) || sz > (1<<31) {
+		if !ok1 || !ok2 || off > math.MaxUint32 || sz > math.MaxUint32 || sz > math.MaxUint32-off {
 			return nil, pos, false
 		}
 		spans[i] = exe.CodeSpan{Arch: arch, Offset: uint32(off), Size: uint32(sz)}
@@ -865,6 +1017,9 @@ func parseStreamMetas(src []byte, pos int, expectedTotal int, maxMem int64) ([]c
 			return nil, pos, ErrCorrupt
 		}
 		rLen := int(rLenU)
+		if i+1 < nChunks && rLen < 4096 {
+			return nil, pos, ErrCorrupt
+		}
 		if p2 >= len(src) {
 			return nil, pos, ErrCorrupt
 		}
@@ -875,6 +1030,12 @@ func parseStreamMetas(src []byte, pos int, expectedTotal int, maxMem int64) ([]c
 		}
 		codec := flags & 0x07
 		if codec > subCodecBWT {
+			return nil, pos, ErrCorrupt
+		}
+		if (flags&subFlagWordDict) != 0 && codec != subCodecBWT {
+			return nil, pos, ErrCorrupt
+		}
+		if (flags&subFlagExe) != 0 && ((flags&subFlagDelta) != 0 || codec == subCodecBWT) {
 			return nil, pos, ErrCorrupt
 		}
 		var m chunkSlice
@@ -1102,15 +1263,9 @@ func decompressStreams(specs []compStreamSpec, maxMem int64, workers int, ctx co
 		return outs, nil
 	}
 
-	for i := 1; i < len(jobs); i++ {
-		cur := jobs[i]
-		j := i - 1
-		for j >= 0 && jobs[j].size < cur.size {
-			jobs[j+1] = jobs[j]
-			j--
-		}
-		jobs[j+1] = cur
-	}
+	slices.SortStableFunc(jobs, func(a, b decJob) int {
+		return cmp.Compare(b.size, a.size)
+	})
 
 	if len(jobs) == 1 || workers <= 1 {
 		ws := acquireCodecWS()

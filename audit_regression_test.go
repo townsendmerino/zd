@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -627,4 +629,384 @@ func FuzzPatchMalformed(f *testing.F) {
 		outDir := t.TempDir()
 		_ = PatchDir(baseDir, outDir, untrusted, WithMaxMemory(4<<20), WithWorkers(2))
 	})
+}
+
+func TestAnthropicAuditRegressions(t *testing.T) {
+	writeTestFile := func(p string, b []byte) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. CRITICAL-1: Case-only rename & Unicode NFD->NFC rename + --delete must never delete synced files.
+	for _, tr := range []string{"wire", "http"} {
+		for _, pair := range [][2]string{
+			{"Readme.txt", "README.txt"},
+			{"Src/a.go", "src/a.go"},
+			{"cafe\u0301.txt", "caf\u00e9.txt"},
+		} {
+			s, d := t.TempDir(), t.TempDir()
+			wantBody := []byte("precious contents, more than nothing")
+			writeTestFile(filepath.Join(d, pair[0]), wantBody)
+			writeTestFile(filepath.Join(s, pair[1]), wantBody)
+			var err error
+			if tr == "wire" {
+				_, err = SyncWire(s, d, WithDelete(true))
+			} else {
+				idx, e := BuildHTTPDirIndex(s)
+				if e != nil {
+					t.Fatal(e)
+				}
+				writeTestFile(filepath.Join(s, HTTPManifestName), idx)
+				srv := httptest.NewServer(http.FileServer(http.Dir(s)))
+				_, err = SyncHTTPDir(srv.URL, d, WithDelete(true))
+				srv.Close()
+			}
+			if err != nil {
+				t.Fatalf("%s case/NFC rename %q -> %q failed: %v", tr, pair[0], pair[1], err)
+			}
+			got, rErr := os.ReadFile(filepath.Join(d, filepath.FromSlash(pair[1])))
+			if rErr != nil || !bytes.Equal(got, wantBody) {
+				t.Fatalf("%s case/NFC rename %q -> %q lost file! rErr=%v got=%q", tr, pair[0], pair[1], rErr, got)
+			}
+		}
+	}
+
+	// Also verify case rename WITHOUT --delete canonicalizes on-disk spelling instead of keeping stale spelling.
+	{
+		s, d := t.TempDir(), t.TempDir()
+		writeTestFile(filepath.Join(d, "Readme"), []byte("old"))
+		writeTestFile(filepath.Join(s, "README"), []byte("new!"))
+		if _, err := SyncWire(s, d); err != nil {
+			t.Fatalf("case rename without delete failed: %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(d, "README"))
+		if err != nil || string(got) != "new!" {
+			t.Fatalf("case rename without delete mismatch: err=%v got=%q", err, got)
+		}
+	}
+
+	// 2. MEDIUM-10: Intra-manifest case & Unicode normalization aliases on normalizing/CI filesystems must reject with ErrCorrupt.
+	{
+		probe := t.TempDir()
+		writeTestFile(filepath.Join(probe, "CaseProbe"), []byte("1"))
+		_, ciErr := os.Stat(filepath.Join(probe, "caseprobe"))
+		isCI := ciErr == nil
+
+		writeTestFile(filepath.Join(probe, "e\u0301.probe"), []byte("1"))
+		_, nfcErr := os.Stat(filepath.Join(probe, "\u00e9.probe"))
+		isNorm := nfcErr == nil
+
+		buildTwoEmptyRecv := func(p1, p2 string) error {
+			if p1 > p2 {
+				p1, p2 = p2, p1
+			}
+			var r []byte
+			r = putUvar(r, 2)
+			for _, p := range []string{p1, p2} {
+				r = append(r, wOpEmpty)
+				r = putUvar(r, uint64(len(p)))
+				r = append(r, p...)
+				r = putUvar(r, 0o644)
+				r = append(r, 0)
+			}
+			var in bytes.Buffer
+			_ = writeFrame(nil, &in, []byte{0}, 2, false, false, 1)
+			_ = writeFrame(nil, &in, r, 2, false, false, 1)
+			_ = writeFrame(nil, &in, nil, 2, false, false, 1)
+			_ = writeFrame(nil, &in, nil, 2, false, false, 1)
+			return RunReceiver(t.TempDir(), &in, io.Discard)
+		}
+		if isCI {
+			if err := buildTwoEmptyRecv("K", "k"); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("expected ErrCorrupt on intra-manifest case collision K/k, got %v", err)
+			}
+		}
+		if isNorm {
+			if err := buildTwoEmptyRecv("e\u0301.txt", "\u00e9.txt"); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("expected ErrCorrupt on intra-manifest NFD/NFC collision, got %v", err)
+			}
+		}
+	}
+
+	// 3. HIGH-2 (Opus): 50,000 tiny 1-byte stored sub-chunks must be rejected immediately without O(N^2) sort hang.
+	{
+		const n = 50000
+		var st []byte
+		st = putUvar(st, n)
+		for range n {
+			st = append(st, 1, 0, 'a')
+		}
+		var p []byte
+		p = append(p, patchMagic...)
+		p = append(p, 0)
+		p = putUvar(p, 0)
+		p = putUvar(p, n)
+		p = append(p, make([]byte, 8)...)
+		p = putUvar(p, 1)
+		p = putUvar(p, n)
+		for _, v := range []int{0, 0, 0, 0, n, 1, 1, 1, 1, len(st)} {
+			p = putUvar(p, uint64(v))
+		}
+		p = append(p, 0, 0, 0, 0)
+		p = append(p, st...)
+		t0 := time.Now()
+		_, err := Patch(nil, nil, p)
+		if !errors.Is(err, ErrCorrupt) || time.Since(t0) > 250*time.Millisecond {
+			t.Fatalf("expected fast ErrCorrupt on tiny non-final sub-chunks, got err=%v in %v", err, time.Since(t0))
+		}
+	}
+
+	// 4. HIGH-3 (Opus): Deep path bomb & cumulative ZDS1 recipe pieces bomb must fail fast within budget.
+	{
+		deepPath := "A00001" + strings.Repeat("/a", 200)
+		if validateRelPath(deepPath) {
+			t.Fatalf("expected >128-component path to be rejected by validateRelPath")
+		}
+
+		const tasks, np = 15, 1 << 18
+		var r []byte
+		r = putUvar(r, tasks)
+		for i := range tasks {
+			r = append(r, wOpRecipe, 2, 'a', byte('a'+i))
+			r = putUvar(r, 0o644)
+			r = append(r, 0)
+			r = putUvar(r, np)
+			r = append(r, 0, 0, 0, 0)
+			r = putUvar(r, np)
+			r = append(r, bytes.Repeat([]byte{1, 1}, np)...)
+		}
+		var in bytes.Buffer
+		_ = writeFrame(nil, &in, []byte{0}, 2, false, false, 1)
+		_ = writeFrame(nil, &in, r, 2, true, false, 4)
+		_ = writeFrame(nil, &in, bytes.Repeat([]byte{'x'}, tasks*np), 2, true, false, 4)
+		_ = writeFrame(nil, &in, nil, 2, false, false, 1)
+		if err := RunReceiver(t.TempDir(), &in, io.Discard, WithMaxMemory(8<<20)); !errors.Is(err, ErrLimitExceeded) {
+			t.Fatalf("expected ErrLimitExceeded on cumulative recipe pieces bomb, got %v", err)
+		}
+	}
+
+	// 5. HIGH-5 (Opus): Oversized HTTP 200 response for 100-byte manifest entries must fail fast without 8x maxMem buffering.
+	{
+		s, d := t.TempDir(), t.TempDir()
+		for i := range 8 {
+			writeTestFile(filepath.Join(s, fmt.Sprintf("f%d", i)), bytes.Repeat([]byte{byte('0' + i)}, 100))
+		}
+		idx, err := BuildHTTPDirIndex(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, HTTPManifestName) {
+				_, _ = w.Write(idx)
+				return
+			}
+			chunk := make([]byte, 64<<10)
+			for range 64 {
+				if _, wErr := w.Write(chunk); wErr != nil {
+					return
+				}
+			}
+		}))
+		_, err = SyncHTTPDir(srv.URL, d, WithMaxMemory(32<<20), WithWorkers(8))
+		srv.Close()
+		if !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("expected ErrCorrupt on oversized HTTP whole-file body, got %v", err)
+		}
+	}
+
+	// 6. HIGH-3 (Sonnet) & MEDIUM-6/7/8/9 (Opus): Blocking weighted memory semaphore, streaming clones,
+	// shared delta base cache, WithMaxOutput disk-bomb protection, and pre-prune out-of-place base verification.
+	{
+		s, d := t.TempDir(), t.TempDir()
+		rng := rand.New(rand.NewPCG(7, 11))
+		for i := range 8 {
+			b := make([]byte, 2<<20)
+			for k := 0; k+8 <= len(b); k += 8 {
+				binary.LittleEndian.PutUint64(b[k:], rng.Uint64())
+			}
+			writeTestFile(filepath.Join(d, fmt.Sprintf("old%02d.bin", i)), b)
+			writeTestFile(filepath.Join(s, fmt.Sprintf("new%02d.bin", i)), b)
+		}
+		if _, err := SyncWire(s, d, WithMaxMemory(5<<20), WithWorkers(8), WithDelete(true)); err != nil {
+			t.Fatalf("expected streaming clone + blocking budget SyncWire at -j 8 to succeed, got %v", err)
+		}
+
+		// Out-of-place PatchDir with wrong base must abort BEFORE --delete prunes outDir.
+		a, bDir, badBase, out := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+		mt := time.Unix(1700000000, 0)
+		for _, dir := range []string{a, bDir} {
+			p := filepath.Join(dir, "f")
+			writeTestFile(p, []byte("AAAA-same-size"))
+			_ = os.Chtimes(p, mt, mt)
+		}
+		pBad := filepath.Join(badBase, "f")
+		writeTestFile(pBad, []byte("BBBB-same-size"))
+		_ = os.Chtimes(pBad, mt, mt)
+		keepPath := filepath.Join(out, "precious-user-data")
+		writeTestFile(keepPath, []byte("keep-me"))
+		patchBytes, err := DiffDir(a, bDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := PatchDir(badBase, out, patchBytes, WithDelete(true)); !errors.Is(err, ErrBaseMismatch) {
+			t.Fatalf("expected ErrBaseMismatch on mismatched base content, got %v", err)
+		}
+		if gotKeep, err := os.ReadFile(keepPath); err != nil || string(gotKeep) != "keep-me" {
+			t.Fatalf("out-of-place PatchDir pruned user file before verifying base! err=%v got=%q", err, gotKeep)
+		}
+
+		// WithMaxOutput cap rejects 300 x 256 KiB clone disk bomb under 2 MiB maxOutput.
+		cBase, cTgt, cOut := t.TempDir(), t.TempDir(), t.TempDir()
+		seedBlob := bytes.Repeat([]byte("clone-payload-1234"), 16384)
+		writeTestFile(filepath.Join(cBase, "seed"), seedBlob)
+		for i := range 32 {
+			writeTestFile(filepath.Join(cTgt, fmt.Sprintf("copy%02d", i)), seedBlob)
+		}
+		cPatch, err := DiffDir(cBase, cTgt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := PatchDir(cBase, cOut, cPatch, WithMaxOutput(2<<20)); !errors.Is(err, ErrLimitExceeded) {
+			t.Fatalf("expected ErrLimitExceeded from WithMaxOutput(2 MiB), got %v", err)
+		}
+	}
+
+	// 7. HIGH-4 (Opus) & HIGH-2/5 (Sonnet): O(N) near-copy Diff, zero false ARM64 spans on random high-entropy data,
+	// and parallel multi-window DiffDir on large single files.
+	{
+		const n = 512 << 10
+		rng := rand.New(rand.NewPCG(1, 2))
+		r := make([]byte, n)
+		for k := 0; k+8 <= len(r); k += 8 {
+			binary.LittleEndian.PutUint64(r[k:], rng.Uint64())
+		}
+		near := bytes.Clone(r)
+		for i := 64; i < 67; i++ {
+			near[i] ^= 0xff
+		}
+		for i := n - 100; i < n-96; i++ {
+			near[i] ^= 0xff
+		}
+		old := append(near, r...)
+
+		t0 := time.Now()
+		p, err := Diff(nil, old, r, WithLevel(LevelDefault))
+		el := time.Since(t0)
+		if err != nil || el > 500*time.Millisecond {
+			t.Fatalf("near-copy Diff regression: err=%v elapsed=%v", err, el)
+		}
+		rest, err := Patch(nil, old, p)
+		if err != nil || !bytes.Equal(rest, r) {
+			t.Fatalf("near-copy Patch round-trip mismatch: err=%v", err)
+		}
+
+		// High-entropy random 4 MiB buffer with 16-byte edit must NOT set pFlagOldExe or pFlagNewExe.
+		randOld := make([]byte, 4<<20)
+		for k := 0; k+8 <= len(randOld); k += 8 {
+			binary.LittleEndian.PutUint64(randOld[k:], rng.Uint64())
+		}
+		randNew := bytes.Clone(randOld)
+		for i := 1 << 20; i < (1<<20)+16; i++ {
+			randNew[i] ^= 0x5A
+		}
+		randPatch, err := Diff(nil, randOld, randNew, WithLevel(LevelFast))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (randPatch[len(patchMagic)] & (pFlagOldExe | pFlagNewExe)) != 0 {
+			t.Fatalf("false ARM64/x86 executable flag set on random data: flags=0x%02x len=%d", randPatch[len(patchMagic)], len(randPatch))
+		}
+		if len(randPatch) > 1024 {
+			t.Fatalf("expected compact patch (<1 KiB) on 16-byte edit of 4 MiB random file, got %d B", len(randPatch))
+		}
+
+		// Parallel multi-window DiffDir on >4 MiB file round-trip.
+		dOld, dNew, dOut := t.TempDir(), t.TempDir(), t.TempDir()
+		writeTestFile(filepath.Join(dOld, "big.bin"), randOld)
+		writeTestFile(filepath.Join(dNew, "big.bin"), randNew)
+		dp, err := DiffDir(dOld, dNew, WithWorkers(4), WithLevel(LevelFast))
+		if err != nil {
+			t.Fatalf("parallel DiffDir failed: %v", err)
+		}
+		if err := PatchDir(dOld, dOut, dp, WithWorkers(4)); err != nil {
+			t.Fatalf("PatchDir after parallel DiffDir failed: %v", err)
+		}
+		gotBig, err := os.ReadFile(filepath.Join(dOut, "big.bin"))
+		if err != nil || !bytes.Equal(gotBig, randNew) {
+			t.Fatalf("parallel DiffDir big.bin mismatch: err=%v", err)
+		}
+	}
+
+	// 8. MEDIUM-11/12/13 & LOW-17 (Opus): Cross-origin Referer/token redaction, SSH trailing-output hang prevention,
+	// >2 GiB uint32 span offsets, and nonexistent wOpUnchanged rejection.
+	{
+		var leakedReferer atomic.Value
+		leakedReferer.Store("")
+		evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			leakedReferer.Store(r.Referer())
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, evil.URL+"/x", http.StatusFound)
+		}))
+		_, err := SyncHTTPFile(srv.URL+"/f.bin?token=SUPERSECRET", filepath.Join(t.TempDir(), "f"))
+		srv.Close()
+		evil.Close()
+		if ref := leakedReferer.Load().(string); ref != "" {
+			t.Fatalf("cross-origin redirect leaked Referer %q", ref)
+		}
+		if err == nil || strings.Contains(err.Error(), "SUPERSECRET") {
+			t.Fatalf("HTTP error leaked secret query token: %v", err)
+		}
+
+		// >2 GiB uint32 span offset accepted by decodeSpans.
+		spEnc := putUvar(nil, 1)
+		spEnc = append(spEnc, 1)
+		spEnc = putUvar(spEnc, 3<<30)
+		spEnc = putUvar(spEnc, 4096)
+		if _, _, ok := decodeSpans(spEnc, 0, 8<<30); !ok {
+			t.Fatal("expected decodeSpans to accept 3 GiB offset within uint32 range")
+		}
+
+		// wOpUnchanged for nonexistent destination file must fail with ErrCorrupt.
+		var r []byte
+		r = putUvar(r, 1)
+		r = append(r, wOpUnchanged, 7)
+		r = append(r, "missing"...)
+		r = putUvar(r, 0o644)
+		r = append(r, 0)
+		var in bytes.Buffer
+		_ = writeFrame(nil, &in, []byte{0}, 2, false, false, 1)
+		_ = writeFrame(nil, &in, r, 2, false, false, 1)
+		_ = writeFrame(nil, &in, nil, 2, false, false, 1)
+		_ = writeFrame(nil, &in, nil, 2, false, false, 1)
+		if err := RunReceiver(t.TempDir(), &in, io.Discard); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("expected ErrCorrupt on nonexistent wOpUnchanged target, got %v", err)
+		}
+
+		// SSH trailing-bytes hang prevention.
+		if runtime.GOOS != "windows" {
+			tmp := t.TempDir()
+			zdBin := filepath.Join(tmp, "zd_ssh_trail")
+			bCmd := exec.Command("go", "build", "-o", zdBin, "./cmd/zd")
+			bCmd.Env = append(os.Environ(), "GOWORK=off")
+			if out, bErr := bCmd.CombinedOutput(); bErr != nil {
+				t.Fatalf("build cmd/zd: %v\n%s", bErr, string(out))
+			}
+			rsh := filepath.Join(tmp, "rsh_trail.sh")
+			_ = os.WriteFile(rsh, []byte("#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done; shift; shift\nsh -c \"$1\"\nhead -c 2000000 /dev/zero\n"), 0o755)
+			s, d := t.TempDir(), t.TempDir()
+			writeTestFile(filepath.Join(s, "a.txt"), []byte("hello"))
+			t0 := time.Now()
+			_, sErr := SyncSSH("host:"+s, d, WithRemoteShell(rsh), WithRemoteBinary(zdBin))
+			if !errors.Is(sErr, ErrCorrupt) || time.Since(t0) > 4*time.Second {
+				t.Fatalf("expected fast ErrCorrupt on trailing SSH stdout bytes, got err=%v in %v", sErr, time.Since(t0))
+			}
+		}
+	}
 }

@@ -5,12 +5,15 @@
 package zd
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -81,11 +84,10 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 	}
 
 	var oldEntries, newEntries []treeEntry
-	var oldCDC11 [][][16]byte
 	var errOld, errNew error
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); oldEntries, oldCDC11, errOld = scanTreeOpt(oldDir, false, 11, cfg) }()
+	go func() { defer wg.Done(); oldEntries, errOld = scanTree(oldDir, false, cfg) }()
 	go func() { defer wg.Done(); newEntries, errNew = scanTree(newDir, false, cfg) }()
 	wg.Wait()
 	if errOld != nil {
@@ -93,6 +95,9 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 	}
 	if errNew != nil {
 		return nil, errNew
+	}
+	if len(oldEntries) > 1<<20 || len(newEntries) > 1<<20 {
+		return nil, ErrLimitExceeded
 	}
 	if err := cfg.ctxErr(); err != nil {
 		return nil, err
@@ -164,17 +169,70 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 
 	var chunkToOld map[[16]byte]int
 	if needChunkIdx {
-		chunkToOld = make(map[[16]byte]int, len(oldEntries)*4)
-		for i, dgs := range oldCDC11 {
-			for _, dg := range dgs {
-				if _, exists := chunkToOld[dg]; !exists {
-					chunkToOld[dg] = i
+		var candOIs []int
+		for i := range oldEntries {
+			if !oldEntries[i].Mode.IsDir() && oldEntries[i].Size >= 512 {
+				candOIs = append(candOIs, i)
+			}
+		}
+		if len(candOIs) > 0 {
+			oldCDC11 := make([][][16]byte, len(candOIs))
+			var cdcFE firstErr
+			chunkCand := func(pos int) {
+				if err := cfg.ctxErr(); err != nil {
+					cdcFE.Set(err)
+					return
+				}
+				oi := candOIs[pos]
+				var dgs [][16]byte
+				if err := streamFastCDCFile(oldRoot, oldEntries[oi].Path, oldEntries[oi].Size, 11, func(_, _ int, dg [16]byte) {
+					dgs = append(dgs, dg)
+				}); err != nil {
+					cdcFE.Set(err)
+					return
+				}
+				oldCDC11[pos] = dgs
+			}
+			nW := min(cfg.workers, len(candOIs))
+			if nW <= 1 {
+				for pos := range candOIs {
+					chunkCand(pos)
+					if err := cdcFE.Err(); err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				ch := make(chan int, len(candOIs))
+				for pos := range candOIs {
+					ch <- pos
+				}
+				close(ch)
+				wg.Add(nW)
+				for range nW {
+					go func() {
+						defer wg.Done()
+						for pos := range ch {
+							if !cdcFE.Failed() {
+								chunkCand(pos)
+							}
+						}
+					}()
+				}
+				wg.Wait()
+				if err := cdcFE.Err(); err != nil {
+					return nil, err
 				}
 			}
-			oldCDC11[i] = nil
+			chunkToOld = make(map[[16]byte]int, len(candOIs)*4)
+			for pos, oi := range candOIs {
+				for _, dg := range oldCDC11[pos] {
+					if _, exists := chunkToOld[dg]; !exists {
+						chunkToOld[dg] = oi
+					}
+				}
+			}
 		}
 	}
-	oldCDC11 = nil
 
 	type perEntryResult struct {
 		kind     uint8
@@ -187,11 +245,24 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 	}
 	results := make([]perEntryResult, len(newEntries))
 	var diffFE firstErr
-	var activeMem atomic.Int64
+	memSem := newMemLimiter(cfg.maxMemory * 2)
+	setDiffErr := func(err error) {
+		if err != nil {
+			diffFE.Set(err)
+			memSem.Abort()
+		}
+	}
+
+	var heavyCount int
+	for i := range newEntries {
+		if !newEntries[i].Mode.IsDir() && newEntries[i].Size >= 4<<20 {
+			heavyCount++
+		}
+	}
 
 	processEntry := func(idx int) {
 		if err := cfg.ctxErr(); err != nil {
-			diffFE.Set(err)
+			setDiffErr(err)
 			return
 		}
 		ne := &newEntries[idx]
@@ -225,15 +296,15 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 			return
 		}
 
-		if activeMem.Add(int64(ne.Size)) > cfg.maxMemory*2 {
-			activeMem.Add(-int64(ne.Size))
-			diffFE.Set(ErrLimitExceeded)
+		relNew, aErr := memSem.Acquire(cfg.ctx, int64(ne.Size))
+		if aErr != nil {
+			setDiffErr(aErr)
 			return
 		}
 		neData, err := readFileInRoot(newRoot, ne.Path, ne.Size)
 		if err != nil {
-			activeMem.Add(-int64(ne.Size))
-			diffFE.Set(err)
+			relNew()
+			setDiffErr(err)
 			return
 		}
 
@@ -260,17 +331,17 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 		isTxt := isTextLike(neData)
 		if baseIdx >= 0 {
 			oe := &oldEntries[baseIdx]
-			if activeMem.Add(int64(oe.Size)) > cfg.maxMemory*2 {
-				activeMem.Add(-int64(oe.Size))
-				activeMem.Add(-int64(ne.Size))
-				diffFE.Set(ErrLimitExceeded)
+			relOld, oAErr := memSem.Acquire(cfg.ctx, int64(oe.Size))
+			if oAErr != nil {
+				relNew()
+				setDiffErr(oAErr)
 				return
 			}
 			oeData, rErr := readFileInRoot(oldRoot, oe.Path, oe.Size)
 			if rErr != nil {
-				activeMem.Add(-int64(oe.Size))
-				activeMem.Add(-int64(ne.Size))
-				diffFE.Set(rErr)
+				relOld()
+				relNew()
+				setDiffErr(rErr)
 				return
 			}
 
@@ -281,29 +352,44 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 				oSpans = exe.DetectSpans(oeData)
 				nSpans = exe.DetectSpans(neData)
 				if len(oSpans) > 0 && len(nSpans) > 0 {
-					ob := make([]byte, len(oeData))
-					copy(ob, oeData)
-					exe.FilterForward(ob, oSpans)
-
-					nb := make([]byte, len(neData))
-					copy(nb, neData)
-					exe.FilterForward(nb, nSpans)
-					if probeFilterWin(oeData, neData, ob, nb, nSpans) {
-						oldFilt = ob
-						newFilt = nb
-					} else {
+					armOK, armUse := probeARM64Filter(oeData, neData, oSpans, nSpans)
+					if armOK && !armUse {
 						oSpans, nSpans = nil, nil
+					} else {
+						ob := make([]byte, len(oeData))
+						copy(ob, oeData)
+						exe.FilterForward(ob, oSpans)
+
+						nb := make([]byte, len(neData))
+						copy(nb, neData)
+						exe.FilterForward(nb, nSpans)
+						if armOK || probeFilterWin(oeData, neData, ob, nb, nSpans) {
+							oldFilt = ob
+							newFilt = nb
+						} else {
+							oSpans, nSpans = nil, nil
+						}
 					}
 				} else {
 					oSpans, nSpans = nil, nil
 				}
 			}
-			oIdx := buildOldIndex(oldFilt, cfg.level, 1)
-			wr := alignWindow(oldFilt, oIdx, newFilt, 0, cfg.level)
-			activeMem.Add(-int64(oe.Size))
+
+			subW := 1
+			if ne.Size >= 4<<20 && cfg.workers > 1 {
+				subW = max(1, cfg.workers/max(1, heavyCount))
+			}
+			oIdx := buildOldIndex(oldFilt, cfg.level, subW)
+			wr, aWinErr := alignMultiWindowForTree(cfg.ctx, oldFilt, oIdx, newFilt, cfg.level, subW)
+			relOld()
+			if aWinErr != nil {
+				relNew()
+				setDiffErr(aWinErr)
+				return
+			}
 
 			if len(wr.ctrl)+len(wr.resMeta)+len(wr.resVals)+len(wr.extra) < len(neData)*95/100 {
-				activeMem.Add(-int64(ne.Size))
+				relNew()
 				var df uint8
 				if len(oSpans) > 0 {
 					df |= dDeltaOldExe
@@ -331,20 +417,29 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 		} else {
 			results[idx] = perEntryResult{kind: dEntryNewB, rawNew: neData}
 		}
-		activeMem.Add(-int64(ne.Size))
+		// Keep relNew() semantic honest: rawNew remains live until stream assembly, bounded by totNew <= cfg.maxMemory.
+		relNew()
 	}
 
-	if len(newEntries) <= 1 || cfg.workers <= 1 {
-		for i := range newEntries {
+	jobOrder := make([]int, len(newEntries))
+	for i := range jobOrder {
+		jobOrder[i] = i
+	}
+	slices.SortStableFunc(jobOrder, func(a, b int) int {
+		return cmp.Compare(newEntries[b].Size, newEntries[a].Size)
+	})
+
+	if len(jobOrder) <= 1 || cfg.workers <= 1 {
+		for _, i := range jobOrder {
 			processEntry(i)
 			if err := diffFE.Err(); err != nil {
 				return nil, err
 			}
 		}
 	} else {
-		nW := min(cfg.workers, len(newEntries))
-		ch := make(chan int, len(newEntries))
-		for i := range newEntries {
+		nW := min(cfg.workers, len(jobOrder))
+		ch := make(chan int, len(jobOrder))
+		for _, i := range jobOrder {
 			ch <- i
 		}
 		close(ch)
@@ -390,7 +485,31 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 	baseTreeDigest := computeBaseTreeDigest(oldEntries)
 	refBaseDigest := computeReferencedBaseDigest(referencedOld, oldCRCs)
 
-	var metaStream, ctrlStream, resMetaStream, resValsStream, textStream, binStream []byte
+	var capCtrl, capResMeta, capResVals, capText, capBin int
+	for i := range results {
+		r := &results[i]
+		switch r.kind {
+		case dEntryDelta:
+			capCtrl += len(r.win.ctrl)
+			capResMeta += len(r.win.resMeta)
+			capResVals += len(r.win.resVals)
+			if (r.dFlags & dDeltaTextEx) != 0 {
+				capText += len(r.win.extra)
+			} else {
+				capBin += len(r.win.extra)
+			}
+		case dEntryNewT:
+			capText += len(r.rawNew)
+		case dEntryNewB:
+			capBin += len(r.rawNew)
+		}
+	}
+	metaStream := make([]byte, 0, len(newEntries)*32+64)
+	ctrlStream := make([]byte, 0, capCtrl)
+	resMetaStream := make([]byte, 0, capResMeta)
+	resValsStream := make([]byte, 0, capResVals)
+	textStream := make([]byte, 0, capText)
+	binStream := make([]byte, 0, capBin)
 	metaStream = putUvar(metaStream, uint64(len(oldEntries)))
 	metaStream = append(metaStream, baseTreeDigest[:]...)
 	metaStream = append(metaStream, refBaseDigest[:]...)
@@ -615,14 +734,15 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			inPlace = true
 		}
 	}
-	pathValidator := newPathOrderValidator(int(nNewU))
+	pathValidator := newPathOrderValidator(int(nNewU), cfg.maxMemory)
 
 	oldRefCount := make(map[int]int)
+	deltaRefCount := make(map[int]int)
 	oldSoleJob := make(map[int]int)
 	referencedOld := make([]bool, len(oldEntries))
 	recordedOldCRC := make([]atomic.Uint32, len(oldEntries))
-	var inPlaceVerifyOIs []int
-	seenInPlaceVerify := make([]bool, len(oldEntries))
+	var totalWrittenBytes uint64
+	maxOut := cfg.effectiveMaxOutput()
 
 	for i := range jobs {
 		if i&255 == 0 {
@@ -649,7 +769,7 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			prevSameIdx = oi + 1
 			oe := &oldEntries[oi]
 			if !pathValidator.Add(oe.Path, oe.Mode.IsDir()) {
-				return ErrCorrupt
+				return pathValidator.Err()
 			}
 			if oe.Size > uint64(cfg.maxMemory) {
 				return ErrLimitExceeded
@@ -659,6 +779,12 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			} else if oe.Size == 0 {
 				jobs[i] = targetJob{kind: dEntryEmpty, path: oe.Path, dirSlash: path.Dir(oe.Path), mode: oe.Mode, modTime: oe.ModTime}
 			} else {
+				if !inPlace {
+					if oe.Size > maxOut-totalWrittenBytes {
+						return ErrLimitExceeded
+					}
+					totalWrittenBytes += oe.Size
+				}
 				referencedOld[oi] = true
 				jobs[i] = targetJob{
 					kind:     dEntrySameIdx,
@@ -669,12 +795,7 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 					size:     int(oe.Size),
 					oldIdx:   oi,
 				}
-				if inPlace {
-					if !seenInPlaceVerify[oi] {
-						seenInPlaceVerify[oi] = true
-						inPlaceVerifyOIs = append(inPlaceVerifyOIs, oi)
-					}
-				} else {
+				if !inPlace {
 					oldRefCount[oi]++
 					oldSoleJob[oi] = i
 				}
@@ -688,7 +809,7 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 		}
 		relP := string(meta[mp2 : mp2+int(pLenU)])
 		if !pathValidator.Add(relP, kind == dEntryDir) {
-			return ErrCorrupt
+			return pathValidator.Err()
 		}
 		mp = mp2 + int(pLenU)
 		modeU, mp3, okM := readUvar(meta, mp)
@@ -717,9 +838,10 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			}
 			mp = mp5
 			oi := int(rU)
-			if oldEntries[oi].Size > uint64(cfg.maxMemory) {
+			if oldEntries[oi].Size > uint64(cfg.maxMemory) || oldEntries[oi].Size > maxOut-totalWrittenBytes {
 				return ErrLimitExceeded
 			}
+			totalWrittenBytes += oldEntries[oi].Size
 			if oldEntries[oi].Size > 0 {
 				referencedOld[oi] = true
 			}
@@ -735,9 +857,10 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 		if !okS || mp5+4 > len(meta) {
 			return ErrCorrupt
 		}
-		if szU > uint64(cfg.maxMemory) {
+		if szU > uint64(cfg.maxMemory) || szU > maxOut-totalWrittenBytes {
 			return ErrLimitExceeded
 		}
+		totalWrittenBytes += szU
 		jb.size = int(szU)
 		jb.crc = binary.LittleEndian.Uint32(meta[mp5 : mp5+4])
 		jb.hasCRC = true
@@ -765,6 +888,7 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			}
 			mp = mp6 + 5
 			oldRefCount[oi]++
+			deltaRefCount[oi]++
 			oldSoleJob[oi] = i
 			if (jb.dFlags & dDeltaOldExe) != 0 {
 				var okO bool
@@ -864,23 +988,61 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 	}
 	defer oldRoot.Close()
 
+	keepDirs := buildKeepDirs(wantDirs, wantFiles)
+	hasInPlaceObstruction := func(rel string) bool {
+		if keepDirs[rel] {
+			return true
+		}
+		for idx := 0; ; {
+			slash := strings.IndexByte(rel[idx:], '/')
+			if slash < 0 {
+				return false
+			}
+			if wantFiles[rel[:idx+slash]] {
+				return true
+			}
+			idx += slash + 1
+		}
+	}
+
 	var wg sync.WaitGroup
-	// When patching inPlace, verify CRC-32C of all referenced base files (except those preloaded below)
-	// before pruning or modifying outDir so any corrupted base tree aborts cleanly without partial writes.
+	// Preload only threatened in-place donor files (overwritten, obstructed, or slated for --delete),
+	// and verify CRC-32C of ALL other referenced base files up front (both in-place and out-of-place!)
+	// BEFORE pruning or modifying outDir.
 	var preloadList []int
+	var verifyOIs []int
 	if inPlace {
-		for oi, rc := range oldRefCount {
+		var writePaths []string
+		for p := range writerJobAtPath {
+			writePaths = append(writePaths, p)
+		}
+		aliasedOverwrites := detectAliasedOverwrites(oldRoot, oldEntries, writePaths)
+		for oi, used := range referencedOld {
+			if !used {
+				continue
+			}
 			p := oldEntries[oi].Path
-			wJob, overwritten := writerJobAtPath[p]
-			if !wantFiles[p] || (overwritten && (rc > 1 || oldSoleJob[oi] != wJob)) {
+			rc := oldRefCount[oi]
+			wJob, exactOver := writerJobAtPath[p]
+			threatened := (cfg.deleteDst && !wantFiles[p]) ||
+				hasInPlaceObstruction(p) ||
+				(exactOver && (rc > 1 || oldSoleJob[oi] != wJob)) ||
+				(!exactOver && aliasedOverwrites[oi])
+			if threatened && rc > 0 {
 				preloadList = append(preloadList, oi)
-			} else if oldEntries[oi].Size > 0 && !seenInPlaceVerify[oi] {
-				seenInPlaceVerify[oi] = true
-				inPlaceVerifyOIs = append(inPlaceVerifyOIs, oi)
+			} else {
+				verifyOIs = append(verifyOIs, oi)
+			}
+		}
+	} else {
+		for oi, used := range referencedOld {
+			if used {
+				verifyOIs = append(verifyOIs, oi)
 			}
 		}
 	}
-	if len(inPlaceVerifyOIs) > 0 {
+
+	if len(verifyOIs) > 0 {
 		var verFE firstErr
 		verifyOne := func(oi int) {
 			if err := cfg.ctxErr(); err != nil {
@@ -894,15 +1056,15 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			}
 			recordedOldCRC[oi].Store(crc)
 		}
-		if len(inPlaceVerifyOIs) == 1 || cfg.workers <= 1 {
-			for _, oi := range inPlaceVerifyOIs {
+		if len(verifyOIs) == 1 || cfg.workers <= 1 {
+			for _, oi := range verifyOIs {
 				verifyOne(oi)
 				if err := verFE.Err(); err != nil {
 					return err
 				}
 			}
 		} else {
-			nW := min(cfg.workers, len(inPlaceVerifyOIs))
+			nW := min(cfg.workers, len(verifyOIs))
 			var nextV atomic.Uint32
 			wg.Add(nW)
 			for range nW {
@@ -910,10 +1072,10 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 					defer wg.Done()
 					for !verFE.Failed() {
 						vIdx := int(nextV.Add(1) - 1)
-						if vIdx >= len(inPlaceVerifyOIs) {
+						if vIdx >= len(verifyOIs) {
 							return
 						}
-						verifyOne(inPlaceVerifyOIs[vIdx])
+						verifyOne(verifyOIs[vIdx])
 					}
 				}()
 			}
@@ -923,7 +1085,14 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			}
 		}
 	}
+	var preloadedBytes int64
 	if len(preloadList) > 0 {
+		for _, oi := range preloadList {
+			preloadedBytes += int64(oldEntries[oi].Size)
+		}
+		if preloadedBytes > cfg.maxMemory {
+			return ErrLimitExceeded
+		}
 		var loadFE firstErr
 		loadOne := func(oi int) {
 			if err := cfg.ctxErr(); err != nil {
@@ -960,7 +1129,7 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			return err
 		}
 	}
-	if inPlace {
+	{
 		plainCRCs := make([]uint32, len(oldEntries))
 		for oi := range oldEntries {
 			plainCRCs[oi] = recordedOldCRC[oi].Load()
@@ -984,6 +1153,10 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 	}
 
 	if err := pruneDestinationRoot(outRoot, wantDirs, wantFiles, cfg.deleteDst); err != nil {
+		return err
+	}
+	aliasTracker, err := canonicalizeAliasesInRoot(outRoot, wantDirs, wantFiles)
+	if err != nil {
 		return err
 	}
 
@@ -1010,42 +1183,124 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			fileIdxs = append(fileIdxs, i)
 		}
 	}
-	if err := prepareDirsInRoot(outRoot, dirsToPrepare); err != nil {
+	if err := prepareDirsInRoot(outRoot, dirsToPrepare, aliasTracker); err != nil {
 		return err
 	}
 
 	var writeFE firstErr
-	var activeOutBytes atomic.Int64
+	memSem := newMemLimiter(cfg.maxMemory)
+	if preloadedBytes > 0 && !memSem.Reserve(preloadedBytes) {
+		return ErrLimitExceeded
+	}
+	setWriteErr := func(err error) {
+		if err != nil {
+			writeFE.Set(err)
+			memSem.Abort()
+		}
+	}
+
+	// Reference-counted shared base cache for base files referenced by multiple dEntryDelta jobs,
+	// avoiding duplicate concurrent 60 MiB+ base reads across workers.
+	type sharedBaseSlot struct {
+		mu      sync.Mutex
+		data    []byte
+		release func()
+		rem     int
+	}
+	sharedBases := make(map[int]*sharedBaseSlot)
+	for oi, drc := range deltaRefCount {
+		if drc > 1 && oldEntries[oi].Data == nil {
+			sharedBases[oi] = &sharedBaseSlot{rem: drc}
+		}
+	}
+
+	acquireDeltaBase := func(oi int) (data []byte, owned bool, done func(), err error) {
+		if pre := oldEntries[oi].Data; pre != nil {
+			return pre, false, func() {}, nil
+		}
+		sz := oldEntries[oi].Size
+		slot, shared := sharedBases[oi]
+		if !shared {
+			rel, aErr := memSem.Acquire(cfg.ctx, int64(sz))
+			if aErr != nil {
+				return nil, false, nil, aErr
+			}
+			b, rErr := readFileInRoot(oldRoot, oldEntries[oi].Path, sz)
+			if rErr != nil {
+				rel()
+				return nil, false, nil, rErr
+			}
+			return b, true, rel, nil
+		}
+
+		slot.mu.Lock()
+		if slot.data == nil {
+			rel, aErr := memSem.Acquire(cfg.ctx, int64(sz))
+			if aErr != nil {
+				slot.mu.Unlock()
+				return nil, false, nil, aErr
+			}
+			b, rErr := readFileInRoot(oldRoot, oldEntries[oi].Path, sz)
+			if rErr != nil {
+				rel()
+				slot.mu.Unlock()
+				return nil, false, nil, rErr
+			}
+			slot.data = b
+			slot.release = rel
+		}
+		b := slot.data
+		slot.mu.Unlock()
+
+		var once sync.Once
+		return b, false, func() {
+			once.Do(func() {
+				slot.mu.Lock()
+				slot.rem--
+				if slot.rem <= 0 {
+					slot.data = nil
+					if slot.release != nil {
+						slot.release()
+						slot.release = nil
+					}
+				}
+				slot.mu.Unlock()
+			})
+		}, nil
+	}
 
 	execFileJob := func(jIdx int) {
 		if err := cfg.ctxErr(); err != nil {
-			writeFE.Set(err)
+			setWriteErr(err)
 			return
 		}
 		jb := &jobs[jIdx]
 		var outBytes []byte
-		var allocBytes int64
+		var releaseOut func()
 
 		switch jb.kind {
 		case dEntryEmpty:
-			if err := writeFileInPreparedDir(outRoot, jb.dirSlash, jb.path, nil, jb.mode, jb.modTime); err != nil {
-				writeFE.Set(err)
+			if err := writeFileInPreparedDir(outRoot, jb.dirSlash, jb.path, nil, jb.mode, jb.modTime, aliasTracker); err != nil {
+				setWriteErr(err)
 			}
 			return
 
 		case dEntrySameIdx, dEntryClone:
 			if pre := oldEntries[jb.oldIdx].Data; pre != nil {
-				if err := writeFileInPreparedDir(outRoot, jb.dirSlash, jb.path, pre, jb.mode, jb.modTime); err != nil {
-					writeFE.Set(err)
+				if err := writeFileInPreparedDir(outRoot, jb.dirSlash, jb.path, pre, jb.mode, jb.modTime, aliasTracker); err != nil {
+					setWriteErr(err)
 				}
 				return
 			}
-			crc, err := copyFileInPreparedDir(oldRoot, oldEntries[jb.oldIdx].Path, uint64(jb.size), outRoot, jb.dirSlash, jb.path, jb.mode, jb.modTime, cfg.maxMemory, &activeOutBytes)
+			crc, err := copyFileInPreparedDir(oldRoot, oldEntries[jb.oldIdx].Path, uint64(jb.size), outRoot, jb.dirSlash, jb.path, jb.mode, jb.modTime, aliasTracker)
 			if err != nil {
-				writeFE.Set(err)
+				setWriteErr(err)
 				return
 			}
-			recordedOldCRC[jb.oldIdx].Store(crc)
+			if crc != recordedOldCRC[jb.oldIdx].Load() {
+				setWriteErr(ErrBaseMismatch)
+				return
+			}
 			return
 
 		case dEntryNewT:
@@ -1054,40 +1309,44 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			outBytes = binAll[jb.eOff : jb.eOff+jb.eLen]
 
 		case dEntryDelta:
-			allocBytes = int64(jb.size)
-			if activeOutBytes.Add(allocBytes) > cfg.maxMemory {
-				activeOutBytes.Add(-allocBytes)
-				writeFE.Set(ErrLimitExceeded)
+			oldData, ownedOld, doneBase, bErr := acquireDeltaBase(jb.oldIdx)
+			if bErr != nil {
+				setWriteErr(bErr)
+				return
+			}
+			oldCRC := crc32c(oldData)
+			if jb.checkBaseCRC && oldCRC != jb.baseCRC {
+				doneBase()
+				setWriteErr(ErrBaseMismatch)
 				return
 			}
 
-			oldData := oldEntries[jb.oldIdx].Data
-			ownedOld := false
-			if oldData == nil {
-				var rErr error
-				oldData, rErr = readFileInRoot(oldRoot, oldEntries[jb.oldIdx].Path, oldEntries[jb.oldIdx].Size)
-				if rErr != nil {
-					activeOutBytes.Add(-allocBytes)
-					writeFE.Set(rErr)
-					return
-				}
-				ownedOld = true
-			}
-			oldCRC := crc32c(oldData)
-			recordedOldCRC[jb.oldIdx].Store(oldCRC)
-			if jb.checkBaseCRC && oldCRC != jb.baseCRC {
-				activeOutBytes.Add(-allocBytes)
-				writeFE.Set(ErrBaseMismatch)
+			var aErr error
+			releaseOut, aErr = memSem.Acquire(cfg.ctx, int64(jb.size))
+			if aErr != nil {
+				doneBase()
+				setWriteErr(aErr)
 				return
 			}
+
+			workOld := oldData
+			var relFilt func()
 			if len(jb.oldSpans) > 0 {
 				if ownedOld {
-					exe.FilterForward(oldData, jb.oldSpans)
+					exe.FilterForward(workOld, jb.oldSpans)
 				} else {
+					rf, fErr := memSem.Acquire(cfg.ctx, int64(len(oldData)))
+					if fErr != nil {
+						releaseOut()
+						doneBase()
+						setWriteErr(fErr)
+						return
+					}
+					relFilt = rf
 					ob := make([]byte, len(oldData))
 					copy(ob, oldData)
 					exe.FilterForward(ob, jb.oldSpans)
-					oldData = ob
+					workOld = ob
 				}
 			}
 			var extSrc []byte
@@ -1097,17 +1356,22 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 				extSrc = binAll[jb.eOff : jb.eOff+jb.eLen]
 			}
 			rebuilt, okA := applySingleWindowDelta(
-				oldData,
+				workOld,
 				jb.size,
 				ctrlAll[jb.cOff:jb.cOff+jb.cLen],
 				resMetaAll[jb.mOff:jb.mOff+jb.mLen],
 				resValsAll[jb.vOff:jb.vOff+jb.vLen],
 				extSrc,
 			)
+			workOld = nil
 			oldData = nil
+			if relFilt != nil {
+				relFilt()
+			}
+			doneBase()
 			if !okA {
-				activeOutBytes.Add(-allocBytes)
-				writeFE.Set(ErrCorrupt)
+				releaseOut()
+				setWriteErr(ErrCorrupt)
 				return
 			}
 			if len(jb.newSpans) > 0 {
@@ -1115,15 +1379,15 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 			}
 			outBytes = rebuilt
 		}
-		if allocBytes > 0 {
-			defer activeOutBytes.Add(-allocBytes)
+		if releaseOut != nil {
+			defer releaseOut()
 		}
 		if jb.hasCRC && crc32c(outBytes) != jb.crc {
-			writeFE.Set(ErrChecksum)
+			setWriteErr(ErrChecksum)
 			return
 		}
-		if err := writeFileInPreparedDir(outRoot, jb.dirSlash, jb.path, outBytes, jb.mode, jb.modTime); err != nil {
-			writeFE.Set(err)
+		if err := writeFileInPreparedDir(outRoot, jb.dirSlash, jb.path, outBytes, jb.mode, jb.modTime, aliasTracker); err != nil {
+			setWriteErr(err)
 			return
 		}
 	}
@@ -1156,16 +1420,6 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 		wg.Wait()
 		if err := writeFE.Err(); err != nil {
 			return err
-		}
-	}
-
-	if !inPlace {
-		plainCRCs := make([]uint32, len(oldEntries))
-		for oi := range oldEntries {
-			plainCRCs[oi] = recordedOldCRC[oi].Load()
-		}
-		if computeReferencedBaseDigest(referencedOld, plainCRCs) != expRefDigest {
-			return ErrBaseMismatch
 		}
 	}
 
@@ -1213,7 +1467,7 @@ func applySingleWindowDelta(oldFilt []byte, targetLen int, ctrl, meta, vals, ext
 		extLen := int(extLenU)
 		seekDelta := zigZagDecode(seekU)
 		if addLen == 0 {
-			if numResU != 0 || seekDelta != 0 {
+			if extLen == 0 || numResU != 0 || seekDelta != 0 {
 				return nil, false
 			}
 		} else {
@@ -1245,8 +1499,16 @@ func applySingleWindowDelta(oldFilt []byte, targetLen int, ctrl, meta, vals, ext
 				if rLen > len(vals)-vp {
 					return nil, false
 				}
-				for k := range rLen {
-					dstSpan[resCur+k] += vals[vp+k]
+				dSub := dstSpan[resCur : resCur+rLen]
+				vSub := vals[vp : vp+rLen]
+				k := 0
+				for ; k+8 <= rLen; k += 8 {
+					dv := binary.LittleEndian.Uint64(dSub[k:])
+					vv := binary.LittleEndian.Uint64(vSub[k:])
+					binary.LittleEndian.PutUint64(dSub[k:], addBytesSWAR64(dv, vv))
+				}
+				for ; k < rLen; k++ {
+					dSub[k] += vSub[k]
 				}
 				resCur += rLen
 				vp += rLen

@@ -8,8 +8,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,7 +53,7 @@ func ParseEndpoint(spec string) (Endpoint, error) {
 		return Endpoint{Kind: EndpointLocal, Path: spec}, nil
 	}
 	if len(spec) >= 3 && ((spec[0] >= 'A' && spec[0] <= 'Z') || (spec[0] >= 'a' && spec[0] <= 'z')) &&
-		spec[1] == ':' && (spec[2] == '\\' || spec[2] == '/') {
+		spec[1] == ':' && (spec[2] == '\\' || (runtime.GOOS == "windows" && spec[2] == '/')) {
 		return Endpoint{Kind: EndpointLocal, Path: spec}, nil
 	}
 
@@ -339,8 +341,40 @@ func SyncSSH(srcSpec, dstSpec string, opts ...Option) (WireStats, error) {
 		// Prevent pipe deadlock if remote child is blocked writing >64 KiB to stdoutPipe.
 		_ = stdoutPipe.Close()
 		cancel()
+	} else {
+		// Verify clean EOF from remote peer without hanging indefinitely if remote writes trailing bytes.
+		eofDone := make(chan error, 1)
+		go func() {
+			var extra [1]byte
+			n, rErr := stdoutPipe.Read(extra[:])
+			if n > 0 {
+				eofDone <- ErrCorrupt
+				return
+			}
+			if rErr != nil && rErr != io.EOF {
+				eofDone <- rErr
+				return
+			}
+			eofDone <- nil
+		}()
+		select {
+		case trailErr := <-eofDone:
+			_ = stdoutPipe.Close()
+			if trailErr != nil {
+				protoErr = trailErr
+				cancel()
+			}
+		case <-time.After(3 * time.Second):
+			_ = stdoutPipe.Close()
+			cancel()
+		case <-subCtx.Done():
+			_ = stdoutPipe.Close()
+			cancel()
+		}
 	}
+	waitTimer := time.AfterFunc(3*time.Second, cancel)
 	waitErr := cmd.Wait()
+	waitTimer.Stop()
 
 	stats.TxBytes = txCount.n.Load()
 	stats.RxBytes = rxReader.n.Load()

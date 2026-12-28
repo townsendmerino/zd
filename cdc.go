@@ -57,10 +57,17 @@ func validateRelPath(p string) bool {
 	if p == "" || len(p) > 4096 || p[0] == '/' {
 		return false
 	}
+	slashes := 0
 	for i := 0; i < len(p); i++ {
 		c := p[i]
 		if c < 0x20 || c == 0x7F || c == '\\' || c == ':' {
 			return false
+		}
+		if c == '/' {
+			slashes++
+			if slashes >= 128 {
+				return false
+			}
 		}
 	}
 	clean := path.Clean(p)
@@ -914,9 +921,255 @@ func randomTempName(dirSlash string) string {
 	return dirSlash + "/" + name
 }
 
-// prepareDirsInRoot creates and Lstat-verifies all unique directory components in dirs once,
-// ensuring every component is a real writable directory (never a regular file or symlink).
-func prepareDirsInRoot(root *os.Root, dirs []string) error {
+// destAliasTracker tracks pre-existing regular files in a destination root after on-disk case
+// and Unicode-normalization aliases have been canonicalized, so any unexpected O_CREATE|O_EXCL
+// EEXIST on a newly created target path immediately detects intra-manifest filesystem collisions.
+type destAliasTracker struct {
+	knownExistingFiles map[string]bool
+	knownExistingDirs  map[string]bool
+	mu                 sync.Mutex
+	createdDirsByPar   map[string][]string
+}
+
+func (t *destAliasTracker) isKnownFile(relPath string) bool {
+	return t != nil && t.knownExistingFiles[relPath]
+}
+
+func (t *destAliasTracker) checkOrRecordDir(root *os.Root, relDir string, st fs.FileInfo) error {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.createdDirsByPar == nil {
+		t.createdDirsByPar = make(map[string][]string)
+	}
+	par := path.Dir(relDir)
+	if st != nil && !t.knownExistingDirs[relDir] {
+		for _, sib := range t.createdDirsByPar[par] {
+			if sib == relDir {
+				return nil
+			}
+			if stSib, err := root.Lstat(filepath.FromSlash(sib)); err == nil && os.SameFile(st, stSib) {
+				return ErrCorrupt
+			}
+		}
+	}
+	if !slices.Contains(t.createdDirsByPar[par], relDir) {
+		t.createdDirsByPar[par] = append(t.createdDirsByPar[par], relDir)
+	}
+	return nil
+}
+
+func renameViaTempInRoot(root *os.Root, dirSlash, oldNative, newNative string) error {
+	if oldNative == newNative {
+		return nil
+	}
+	if dirSlash != "." && dirSlash != "" {
+		_ = root.Chmod(filepath.FromSlash(dirSlash), 0o755)
+	}
+	tmpNative := filepath.FromSlash(randomTempName(dirSlash))
+	if err := root.Rename(oldNative, tmpNative); err != nil {
+		return err
+	}
+	if err := root.Rename(tmpNative, newNative); err != nil {
+		_ = root.Rename(tmpNative, oldNative)
+		return err
+	}
+	return nil
+}
+
+// detectAliasedOverwrites scans oldEntries against wanted target file paths in dstRoot and returns
+// a boolean slice marking every oldEntries[oi] that will be overwritten either by exact path match
+// or by a case-insensitive / Unicode-normalizing (NFC/NFD) alias on the destination filesystem.
+func detectAliasedOverwrites(dstRoot *os.Root, oldEntries []treeEntry, targetPaths []string) []bool {
+	overwritten := make([]bool, len(oldEntries))
+	oldByPath := make(map[string]int, len(oldEntries))
+	oldByDir := make(map[string][]int)
+	for i := range oldEntries {
+		if oldEntries[i].Mode.IsDir() {
+			continue
+		}
+		p := oldEntries[i].Path
+		oldByPath[p] = i
+		d := strings.ToLower(path.Dir(p))
+		oldByDir[d] = append(oldByDir[d], i)
+	}
+	oldInfoCache := make(map[int]fs.FileInfo)
+	getOldInfo := func(oi int) fs.FileInfo {
+		if fi, ok := oldInfoCache[oi]; ok {
+			return fi
+		}
+		fi, err := dstRoot.Lstat(filepath.FromSlash(oldEntries[oi].Path))
+		if err != nil {
+			return nil
+		}
+		oldInfoCache[oi] = fi
+		return fi
+	}
+
+	for _, tp := range targetPaths {
+		if oi, exact := oldByPath[tp]; exact {
+			overwritten[oi] = true
+			continue
+		}
+		stT, err := dstRoot.Lstat(filepath.FromSlash(tp))
+		if err != nil || !stT.Mode().IsRegular() {
+			continue
+		}
+		cands := oldByDir[strings.ToLower(path.Dir(tp))]
+		matched := false
+		for _, oi := range cands {
+			if fi := getOldInfo(oi); fi != nil && os.SameFile(stT, fi) {
+				overwritten[oi] = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			for oi := range oldEntries {
+				if oldEntries[oi].Mode.IsDir() || overwritten[oi] {
+					continue
+				}
+				if fi := getOldInfo(oi); fi != nil && os.SameFile(stT, fi) {
+					overwritten[oi] = true
+					break
+				}
+			}
+		}
+	}
+	return overwritten
+}
+
+// canonicalizeAliasesInRoot renames any pre-existing directory or regular file in root whose
+// on-disk spelling differs only by case or Unicode normalization (NFC/NFD) from a wanted path,
+// and returns a destAliasTracker recording all pre-existing entries now at canonical paths.
+func canonicalizeAliasesInRoot(root *os.Root, wantDirs, wantFiles map[string]bool) (*destAliasTracker, error) {
+	keepDirs := buildKeepDirs(wantDirs, wantFiles)
+
+	// Step 1: Canonicalize directory spellings top-down so child paths resolve under wanted prefixes.
+	sortedKeepDirs := make([]string, 0, len(keepDirs))
+	for d := range keepDirs {
+		sortedKeepDirs = append(sortedKeepDirs, d)
+	}
+	slices.SortFunc(sortedKeepDirs, func(a, b string) int {
+		da := strings.Count(a, "/")
+		db := strings.Count(b, "/")
+		if da != db {
+			return cmp.Compare(da, db)
+		}
+		return cmp.Compare(a, b)
+	})
+
+	readDirNames := func(relDir string) ([]fs.DirEntry, error) {
+		openPath := "."
+		if relDir != "" && relDir != "." {
+			openPath = relDir
+		}
+		return fs.ReadDir(root.FS(), openPath)
+	}
+
+	for _, wd := range sortedKeepDirs {
+		stWant, err := root.Lstat(filepath.FromSlash(wd))
+		if err != nil || !stWant.IsDir() {
+			continue
+		}
+		par := path.Dir(wd)
+		wantBase := path.Base(wd)
+		ents, err := readDirNames(par)
+		if err != nil {
+			continue
+		}
+		hasExact := false
+		for _, de := range ents {
+			if de.Name() == wantBase {
+				hasExact = true
+				break
+			}
+		}
+		if hasExact {
+			continue
+		}
+		for _, de := range ents {
+			if !de.IsDir() {
+				continue
+			}
+			diskRel := de.Name()
+			if par != "." && par != "" {
+				diskRel = par + "/" + de.Name()
+			}
+			if keepDirs[diskRel] {
+				continue
+			}
+			if stDisk, sErr := root.Lstat(filepath.FromSlash(diskRel)); sErr == nil && os.SameFile(stWant, stDisk) {
+				if err := renameViaTempInRoot(root, par, filepath.FromSlash(diskRel), filepath.FromSlash(wd)); err != nil {
+					return nil, err
+				}
+				break
+			}
+		}
+	}
+
+	// Step 2: Walk root after directory canonicalization, canonicalize aliased regular file spellings,
+	// and populate knownExistingFiles / knownExistingDirs.
+	diskFilesByDir := make(map[string][]string)
+	knownFiles := make(map[string]bool)
+	knownDirs := make(map[string]bool)
+	err := fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if rel == "." || rel == HTTPManifestName {
+			return nil
+		}
+		if d.IsDir() {
+			knownDirs[rel] = true
+		} else if d.Type().IsRegular() {
+			knownFiles[rel] = true
+			par := path.Dir(rel)
+			diskFilesByDir[par] = append(diskFilesByDir[par], rel)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	for wf := range wantFiles {
+		if knownFiles[wf] {
+			continue
+		}
+		stWant, lErr := root.Lstat(filepath.FromSlash(wf))
+		if lErr != nil || !stWant.Mode().IsRegular() {
+			continue
+		}
+		par := path.Dir(wf)
+		for _, diskRel := range diskFilesByDir[par] {
+			if wantFiles[diskRel] || !knownFiles[diskRel] {
+				continue
+			}
+			if stDisk, sErr := root.Lstat(filepath.FromSlash(diskRel)); sErr == nil && os.SameFile(stWant, stDisk) {
+				if err := renameViaTempInRoot(root, par, filepath.FromSlash(diskRel), filepath.FromSlash(wf)); err != nil {
+					return nil, err
+				}
+				delete(knownFiles, diskRel)
+				knownFiles[wf] = true
+				break
+			}
+		}
+	}
+
+	return &destAliasTracker{
+		knownExistingFiles: knownFiles,
+		knownExistingDirs:  knownDirs,
+	}, nil
+}
+
+func prepareDirsInRoot(root *os.Root, dirs []string, tracker ...*destAliasTracker) error {
+	var tr *destAliasTracker
+	if len(tracker) > 0 {
+		tr = tracker[0]
+	}
 	if len(dirs) == 0 {
 		return nil
 	}
@@ -955,8 +1208,15 @@ func prepareDirsInRoot(root *os.Root, dirs []string) error {
 				if sErr != nil || !st.IsDir() {
 					return err
 				}
+				if err := tr.checkOrRecordDir(root, cur, st); err != nil {
+					return err
+				}
 				if (st.Mode().Perm() & 0o700) != 0o700 {
 					_ = root.Chmod(nativeCur, 0o755)
+				}
+			} else {
+				if err := tr.checkOrRecordDir(root, cur, nil); err != nil {
+					return err
 				}
 			}
 			verified[cur] = struct{}{}
@@ -969,47 +1229,58 @@ func prepareDirsInRoot(root *os.Root, dirs []string) error {
 // been created and Lstat-verified via prepareDirsInRoot. It uses a single-syscall O_CREATE|O_EXCL
 // fast path for brand-new files (which never follows terminal symlinks), falling back to an atomic
 // sibling temp file + Rename only when the target path already exists.
-func writeFileInPreparedDir(root *os.Root, dirSlash, relPath string, data []byte, mode fs.FileMode, modUnix int64) error {
+func writeFileInPreparedDir(root *os.Root, dirSlash, relPath string, data []byte, mode fs.FileMode, modUnix int64, tracker ...*destAliasTracker) error {
+	var tr *destAliasTracker
+	if len(tracker) > 0 {
+		tr = tracker[0]
+	}
 	perm := mode.Perm()
 	if perm == 0 {
 		perm = 0o644
 	}
 	dstNative := filepath.FromSlash(relPath)
 
-	f, err := root.OpenFile(dstNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-	if err != nil && os.IsPermission(err) && dirSlash != "." && dirSlash != "" {
-		_ = root.Chmod(filepath.FromSlash(dirSlash), 0o755)
-		f, err = root.OpenFile(dstNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-	}
-	if err == nil {
-		var wErr error
-		if len(data) > 0 {
-			_, wErr = f.Write(data)
+	if !tr.isKnownFile(relPath) {
+		f, err := root.OpenFile(dstNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if err != nil && os.IsPermission(err) && dirSlash != "." && dirSlash != "" {
+			_ = root.Chmod(filepath.FromSlash(dirSlash), 0o755)
+			f, err = root.OpenFile(dstNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 		}
-		if wErr == nil {
-			if f.Chmod(perm) != nil {
-				_ = root.Chmod(dstNative, perm)
+		if err == nil {
+			var wErr error
+			if len(data) > 0 {
+				_, wErr = f.Write(data)
+			}
+			if wErr == nil {
+				if f.Chmod(perm) != nil {
+					_ = root.Chmod(dstNative, perm)
+				}
+			}
+			cErr := f.Close()
+			if wErr != nil || cErr != nil {
+				_ = root.Remove(dstNative)
+				if wErr != nil {
+					return wErr
+				}
+				return cErr
+			}
+			mt := time.Unix(modUnix, 0).UTC()
+			_ = root.Chtimes(dstNative, mt, mt)
+			return nil
+		}
+		if !os.IsExist(err) {
+			return err
+		}
+		if tr != nil {
+			if st, lErr := root.Lstat(dstNative); lErr == nil && st.Mode().IsRegular() {
+				return ErrCorrupt
 			}
 		}
-		cErr := f.Close()
-		if wErr != nil || cErr != nil {
-			_ = root.Remove(dstNative)
-			if wErr != nil {
-				return wErr
-			}
-			return cErr
-		}
-		mt := time.Unix(modUnix, 0).UTC()
-		_ = root.Chtimes(dstNative, mt, mt)
-		return nil
-	}
-	if !os.IsExist(err) {
-		return err
 	}
 
 	tmpSlash := randomTempName(dirSlash)
 	tmpNative := filepath.FromSlash(tmpSlash)
-	f, err = root.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	f, err := root.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 	if err != nil && os.IsPermission(err) && dirSlash != "." && dirSlash != "" {
 		_ = root.Chmod(filepath.FromSlash(dirSlash), 0o755)
 		f, err = root.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
@@ -1050,54 +1321,134 @@ func writeFileInPreparedDir(root *os.Root, dirSlash, relPath string, data []byte
 	return nil
 }
 
-// copyFileInPreparedDir copies srcRel (of exact expectedSize) from srcRoot to dstRel in dstRoot
-// using pooled buffers without retaining file bytes on the heap, returning the source CRC-32C.
-func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64, dstRoot *os.Root, dirSlash, dstRel string, mode fs.FileMode, modUnix int64, maxMem int64, activeBytes *atomic.Int64) (uint32, error) {
+// copyFileInPreparedDir streams srcRel (of exact expectedSize) from srcRoot to dstRel in dstRoot
+// using a pooled 128 KiB scratch buffer without buffering large files on the heap, returning CRC-32C.
+func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64, dstRoot *os.Root, dirSlash, dstRel string, mode fs.FileMode, modUnix int64, tracker ...*destAliasTracker) (uint32, error) {
 	if expectedSize == 0 {
-		return 0, writeFileInPreparedDir(dstRoot, dirSlash, dstRel, nil, mode, modUnix)
+		return 0, writeFileInPreparedDir(dstRoot, dirSlash, dstRel, nil, mode, modUnix, tracker...)
 	}
+	var tr *destAliasTracker
+	if len(tracker) > 0 {
+		tr = tracker[0]
+	}
+
+	inF, err := srcRoot.Open(filepath.FromSlash(srcRel))
+	if err != nil {
+		return 0, err
+	}
+	defer inF.Close()
+
+	st, sErr := inF.Stat()
+	if sErr != nil {
+		return 0, sErr
+	}
+	if !st.Mode().IsRegular() || st.Size() != int64(expectedSize) {
+		return 0, ErrBaseMismatch
+	}
+
+	scratch := scanBufPool.Get().(*[scanScratchSize]byte)
+	defer scanBufPool.Put(scratch)
+
 	if expectedSize <= scanScratchSize {
-		scratch := scanBufPool.Get().(*[scanScratchSize]byte)
-		defer scanBufPool.Put(scratch)
-		f, err := srcRoot.Open(filepath.FromSlash(srcRel))
-		if err != nil {
-			return 0, err
-		}
-		st, sErr := f.Stat()
-		if sErr != nil {
-			_ = f.Close()
-			return 0, sErr
-		}
-		if !st.Mode().IsRegular() || st.Size() != int64(expectedSize) {
-			_ = f.Close()
-			return 0, ErrBaseMismatch
-		}
 		buf := scratch[:int(expectedSize)]
-		_, rErr := io.ReadFull(f, buf)
-		_ = f.Close()
-		if rErr != nil {
+		if _, rErr := io.ReadFull(inF, buf); rErr != nil {
 			if rErr == io.EOF || rErr == io.ErrUnexpectedEOF {
 				return 0, ErrBaseMismatch
 			}
 			return 0, rErr
 		}
-		crc := crc32c(buf)
-		return crc, writeFileInPreparedDir(dstRoot, dirSlash, dstRel, buf, mode, modUnix)
+		return crc32c(buf), writeFileInPreparedDir(dstRoot, dirSlash, dstRel, buf, mode, modUnix, tr)
 	}
 
-	if activeBytes != nil {
-		if activeBytes.Add(int64(expectedSize)) > maxMem {
-			activeBytes.Add(-int64(expectedSize))
-			return 0, ErrLimitExceeded
-		}
-		defer activeBytes.Add(-int64(expectedSize))
+	perm := mode.Perm()
+	if perm == 0 {
+		perm = 0o644
 	}
-	buf, err := readFileInRoot(srcRoot, srcRel, expectedSize)
+	dstNative := filepath.FromSlash(dstRel)
+	useDirectExcl := !tr.isKnownFile(dstRel)
+	writeTarget := dstNative
+	if !useDirectExcl {
+		writeTarget = filepath.FromSlash(randomTempName(dirSlash))
+	}
+
+	openOut := func(target string) (*os.File, error) {
+		f, oErr := dstRoot.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if oErr != nil && os.IsPermission(oErr) && dirSlash != "." && dirSlash != "" {
+			_ = dstRoot.Chmod(filepath.FromSlash(dirSlash), 0o755)
+			f, oErr = dstRoot.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		}
+		return f, oErr
+	}
+
+	outF, err := openOut(writeTarget)
+	if err != nil && useDirectExcl && os.IsExist(err) {
+		if tr != nil {
+			if stEx, lErr := dstRoot.Lstat(dstNative); lErr == nil && stEx.Mode().IsRegular() {
+				return 0, ErrCorrupt
+			}
+		}
+		useDirectExcl = false
+		writeTarget = filepath.FromSlash(randomTempName(dirSlash))
+		outF, err = openOut(writeTarget)
+	}
 	if err != nil {
 		return 0, err
 	}
-	crc := crc32c(buf)
-	return crc, writeFileInPreparedDir(dstRoot, dirSlash, dstRel, buf, mode, modUnix)
+
+	var crc uint32
+	var copied uint64
+	var copyErr error
+	for copied < expectedSize {
+		want := int(min(uint64(len(scratch)), expectedSize-copied))
+		n, rErr := inF.Read(scratch[:want])
+		if n > 0 {
+			crc = updateCRC32C(crc, scratch[:n])
+			if _, wErr := outF.Write(scratch[:n]); wErr != nil {
+				copyErr = wErr
+				break
+			}
+			copied += uint64(n)
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			copyErr = rErr
+			break
+		}
+	}
+	if copyErr == nil && copied != expectedSize {
+		copyErr = ErrBaseMismatch
+	}
+	if copyErr == nil {
+		if outF.Chmod(perm) != nil {
+			_ = dstRoot.Chmod(writeTarget, perm)
+		}
+	}
+	cErr := outF.Close()
+	if copyErr != nil || cErr != nil {
+		_ = dstRoot.Remove(writeTarget)
+		if copyErr != nil {
+			return 0, copyErr
+		}
+		return 0, cErr
+	}
+	mt := time.Unix(modUnix, 0).UTC()
+	_ = dstRoot.Chtimes(writeTarget, mt, mt)
+
+	if !useDirectExcl {
+		if err := dstRoot.Rename(writeTarget, dstNative); err != nil {
+			if stEx, sErr := dstRoot.Lstat(dstNative); sErr == nil && stEx.Mode().IsRegular() {
+				_ = dstRoot.Chmod(dstNative, 0o644)
+				if err2 := dstRoot.Rename(writeTarget, dstNative); err2 == nil {
+					return crc, nil
+				}
+			}
+			_ = dstRoot.Remove(writeTarget)
+			return 0, err
+		}
+	}
+	return crc, nil
 }
 
 // writeFileInRoot atomically writes data to slash-separated relPath inside root via O_EXCL
@@ -1184,6 +1535,24 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 	if err != nil {
 		return err
 	}
+	hasDirObstruction := func(rel string) bool {
+		if keepDirs[rel] {
+			return true
+		}
+		stIt, err := root.Lstat(filepath.FromSlash(rel))
+		if err != nil {
+			return false
+		}
+		par := path.Dir(rel)
+		for kd := range keepDirs {
+			if path.Dir(kd) == par {
+				if stK, kErr := root.Lstat(filepath.FromSlash(kd)); kErr == nil && os.SameFile(stIt, stK) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	hasFileConflict := func(rel string) bool {
 		if wantFiles[rel] {
 			return true
@@ -1191,13 +1560,24 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 		for idx := 0; ; {
 			slash := strings.IndexByte(rel[idx:], '/')
 			if slash < 0 {
-				return false
+				break
 			}
 			if wantFiles[rel[:idx+slash]] {
 				return true
 			}
 			idx += slash + 1
 		}
+		if stIt, err := root.Lstat(filepath.FromSlash(rel)); err == nil {
+			par := path.Dir(rel)
+			for wf := range wantFiles {
+				if path.Dir(wf) == par {
+					if stW, wErr := root.Lstat(filepath.FromSlash(wf)); wErr == nil && os.SameFile(stIt, stW) {
+						return true
+					}
+				}
+			}
+		}
+		return false
 	}
 	for i := range items {
 		if items[i].isDir && deleteExtraneous && hasFileConflict(items[i].rel) {
@@ -1207,7 +1587,7 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
 		shouldRemove := false
-		if !it.isDir && keepDirs[it.rel] {
+		if !it.isDir && hasDirObstruction(it.rel) {
 			shouldRemove = true
 		} else if !it.isDir && deleteExtraneous && hasFileConflict(it.rel) && !wantFiles[it.rel] {
 			shouldRemove = true
@@ -1228,9 +1608,24 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 }
 
 // pruneDestinationRoot removes extraneous entries (including symlinks) when WithDelete(true) is
-// active, and clears file-vs-directory type obstructions.
+// active, and clears file-vs-directory type obstructions. Before removing any entry on
+// case-insensitive or Unicode-normalizing filesystems, it checks os.SameFile against wanted
+// sibling paths and renames any remaining alias to its canonical wanted spelling instead of deleting.
 func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map[string]bool, deleteExtraneous bool) error {
 	keepDirs := buildKeepDirs(wantDirs, wantFiles)
+	wantFilesByDir := make(map[string][]string)
+	wantDirsByDir := make(map[string][]string)
+	if deleteExtraneous {
+		for wf := range wantFiles {
+			d := path.Dir(wf)
+			wantFilesByDir[d] = append(wantFilesByDir[d], wf)
+		}
+		for wd := range keepDirs {
+			d := path.Dir(wd)
+			wantDirsByDir[d] = append(wantDirsByDir[d], wd)
+		}
+	}
+
 	type diskItem struct {
 		rel   string
 		isDir bool
@@ -1249,18 +1644,42 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 	if err != nil {
 		return err
 	}
-	for i := range items {
-		if items[i].isDir && deleteExtraneous && !keepDirs[items[i].rel] {
-			_ = root.Chmod(filepath.FromSlash(items[i].rel), 0o755)
+
+	resolveWantedAlias := func(it diskItem) (string, bool) {
+		stIt, err := root.Lstat(filepath.FromSlash(it.rel))
+		if err != nil {
+			return "", false
 		}
+		par := path.Dir(it.rel)
+		var cands []string
+		if it.isDir {
+			cands = wantDirsByDir[par]
+		} else {
+			cands = wantFilesByDir[par]
+		}
+		for _, wp := range cands {
+			if stW, wErr := root.Lstat(filepath.FromSlash(wp)); wErr == nil && os.SameFile(stIt, stW) {
+				return wp, true
+			}
+		}
+		return "", false
 	}
+
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
 		shouldRemove := false
 		if deleteExtraneous {
 			if it.isDir && !keepDirs[it.rel] {
+				if canon, isAlias := resolveWantedAlias(it); isAlias {
+					_ = renameViaTempInRoot(root, path.Dir(it.rel), filepath.FromSlash(it.rel), filepath.FromSlash(canon))
+					continue
+				}
 				shouldRemove = true
 			} else if !it.isDir && !wantFiles[it.rel] {
+				if canon, isAlias := resolveWantedAlias(it); isAlias {
+					_ = renameViaTempInRoot(root, path.Dir(it.rel), filepath.FromSlash(it.rel), filepath.FromSlash(canon))
+					continue
+				}
 				shouldRemove = true
 			}
 		} else {
@@ -1271,6 +1690,9 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 			}
 		}
 		if shouldRemove {
+			if it.isDir {
+				_ = root.Chmod(filepath.FromSlash(it.rel), 0o755)
+			}
 			parent := path.Dir(it.rel)
 			if parent != "." && parent != "" {
 				_ = root.Chmod(filepath.FromSlash(parent), 0o755)

@@ -4,6 +4,22 @@ All notable changes to `zd` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.1.1] - 2026-12-27
+
+100% wire-compatible safety, memory-footprint, and throughput release addressing all findings from independent Anthropic Claude Sonnet & Claude Opus engineering and security audits (`ZDP1`, `ZDD1`, `ZDS1`, `.zdi`, and `.zdmanifest` formats unchanged).
+
+### Fixed & Improved
+- **Case-Insensitive & Unicode-Normalizing Filesystem `--delete` Safety (`cdc.go`, `sync.go`, `transport_http.go`, `tree.go`):**
+  - Fixed a case-only / Unicode-normalization (`NFC`/`NFD`) rename bug on APFS/NTFS where writing a renamed file (`Readme.txt` → `README.txt`, `Src/a.go` → `src/a.go`, or NFD → NFC `café.txt`) preserved the old directory entry spelling and caused post-write `--delete` pruning to remove the newly synced file.
+  - Added pre-write `os.SameFile` alias detection and temp-hop spelling canonicalization, donor preload protection for aliased overwrites, `O_CREATE|O_EXCL` intra-manifest Unicode/case collision rejection, and `os.SameFile` prune guards.
+- **Deterministic Blocking Memory Budgets & Lower Peak RSS (`codec.go`, `cdc.go`, `tree.go`, `sync.go`, `transport_http.go`):**
+  - Replaced non-blocking atomic budget checks (which could fail spuriously at `-j > 1` when concurrent workers temporarily held buffers) with a context-aware blocking weighted semaphore (`memLimiter`), failing with `ErrLimitExceeded` only when a single item exceeds `WithMaxMemory`.
+  - Streamed file clones `> 128 KiB` directly through pooled `128 KiB` scratch buffers (eliminating whole-file heap allocations on directory renames/clones), shared reference-counted base buffers across concurrent `PatchDir` delta workers, preloaded in-place `PatchDir` donors only on actual path/prune conflicts, verified out-of-place `PatchDir` base digests *before* `--delete` pruning, switched `SyncHTTPFile` from `io.ReadAll` to streaming FastCDC + `ReadAt`, and raised `SharedU32` pool retention to `20 MiB` so `-3` (`LevelBest`) reuses pooled arenas.
+- **Throughput, Ratio, & DoS Hardening (`bdiff.go`, `tree.go`, `internal/exe`, `codec.go`, `transport_http.go`, `transport_ssh.go`, `cmd/zd`):**
+  - **False-positive ARM64 elimination on high-entropy data:** Required ARM64 function prologue/return anchors and consecutive 4 KiB raw code windows in `exe.DetectSpans` (and disabled unanchored fallback filtering in `bdiff.go`), eliminating ~58 KB of false span headers and wasted filter copies on random/compressed files.
+  - **Linear-time near-copy alignment & parallel intra-file `DiffDir`:** Short-circuited `lastoffset` exact-run resumptions and cached long candidate matches in `alignWindowWithWSCtx` (`91s` → `< 5 ms` on 1 MiB adversarial near-copy inputs), added multi-window intra-file parallelism + largest-first LPT scheduling + lazy FastCDC old-tree indexing in `DiffDir` (**~2.5× faster `dir-diff`** on large single files), and shared 64-bit SWAR residual addition in `PatchDir`.
+  - **HTTP/SSH & Untrusted Input Hardening:** Replaced `O(N^2)` chunk job insertion sort with `slices.SortStableFunc`, enforced `>= 4 KiB` non-final sub-chunks, capped path depth (`<= 128`) and cumulative `ZDS1`/HTTP chunk/piece allocations, added `zd.WithMaxOutput`, split large fresh HTTP downloads into `<= 8 MiB` parallel ranges with idle-watchdog timeouts (replacing the fixed 5-minute whole-body timeout), stripped cross-origin `Referer`/`Authorization` headers and redacted query tokens in HTTP errors, and prevented trailing remote stdout bytes from hanging `SyncSSH`.
+
 ## [v0.1.0] - 2026-12-27
 
 Initial public release of `zd` — a zero-dependency, pure-Go (`CGO_ENABLED=0`) executable-aware binary delta patcher, solid directory delta bundler, and 2-RTT SSH / stateless HTTP `Range` directory sync engine.

@@ -7,6 +7,7 @@ package zd
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"math/bits"
 	"sync"
@@ -499,13 +500,15 @@ func probeARM64Filter(oldRaw, newRaw []byte, oldSpans, newSpans []exe.CodeSpan) 
 		}
 	}
 	bestSp := newSpans[0]
-	for _, sp := range newSpans[1:] {
+	var totalSpanBytes uint64
+	for _, sp := range newSpans {
+		totalSpanBytes += uint64(sp.Size)
 		if sp.Size > bestSp.Size {
 			bestSp = sp
 		}
 	}
 	if bestSp.Size < 16384 || len(oldRaw) < 16384 {
-		return true, true
+		return true, bestSp.Size >= 4096 && totalSpanBytes*2 >= uint64(len(newRaw))
 	}
 
 	oldPages := min(int32((len(oldRaw)+4095)>>12)+16384, 1<<19)
@@ -585,7 +588,7 @@ func probeARM64Filter(oldRaw, newRaw []byte, oldSpans, newSpans []exe.CodeSpan) 
 		}
 	}
 	if matched == 0 {
-		return true, true
+		return true, false
 	}
 	return true, filtEq > rawEq
 }
@@ -596,13 +599,15 @@ func probeARM64Filter(oldRaw, newRaw []byte, oldSpans, newSpans []exe.CodeSpan) 
 func probeFilterWin(oldRaw, newRaw, oldFilt, newFilt []byte, newSpans []exe.CodeSpan) bool {
 	// Find largest executable span in newSpans.
 	bestSp := newSpans[0]
-	for _, sp := range newSpans[1:] {
+	var totalSpanBytes uint64
+	for _, sp := range newSpans {
+		totalSpanBytes += uint64(sp.Size)
 		if sp.Size > bestSp.Size {
 			bestSp = sp
 		}
 	}
 	if bestSp.Size < 16384 || len(oldRaw) < 16384 {
-		return true
+		return bestSp.Size >= 4096 && totalSpanBytes*2 >= uint64(len(newRaw))
 	}
 
 	// Build a lightweight 64K-entry direct 12-byte anchor table on oldFilt across [0..len(oldFilt)).
@@ -642,7 +647,7 @@ func probeFilterWin(oldRaw, newRaw, oldFilt, newFilt []byte, newSpans []exe.Code
 		}
 	}
 	if matched == 0 {
-		return true
+		return false
 	}
 	return filtEq > rawEq
 }
@@ -807,12 +812,17 @@ type winResult struct {
 }
 
 type alignWS struct {
-	lh   localHash4
-	ctrl []byte
-	gaps []byte
-	lens []byte
-	vals []byte
-	ext  []byte
+	lh             localHash4
+	ctrl           []byte
+	gaps           []byte
+	lens           []byte
+	vals           []byte
+	ext            []byte
+	hasFirstAdd    bool
+	firstSeekStart int
+	firstSeekEnd   int
+	firstAddOldPos int
+	endOldCursor   int
 }
 
 var alignWSPool = sync.Pool{
@@ -821,13 +831,22 @@ var alignWSPool = sync.Pool{
 
 func acquireAlignWS() *alignWS {
 	aws := alignWSPool.Get().(*alignWS)
+	aws.reset()
+	return aws
+}
+
+func (aws *alignWS) reset() {
 	aws.lh.inited = false
 	aws.ctrl = aws.ctrl[:0]
 	aws.gaps = aws.gaps[:0]
 	aws.lens = aws.lens[:0]
 	aws.vals = aws.vals[:0]
 	aws.ext = aws.ext[:0]
-	return aws
+	aws.hasFirstAdd = false
+	aws.firstSeekStart = 0
+	aws.firstSeekEnd = 0
+	aws.firstAddOldPos = 0
+	aws.endOldCursor = 0
 }
 
 func releaseAlignWS(aws *alignWS) {
@@ -948,10 +967,12 @@ func extractSparseResiduals(oldSlice, newSlice []byte, resGaps, resLens, resVals
 	return resGaps, resLens, resVals, runs
 }
 
-func alignWindow(oldFilt []byte, idx *oldIndex, win []byte, wStart int, level int) winResult {
+func alignWindow(ctx context.Context, oldFilt []byte, idx *oldIndex, win []byte, wStart int, level int) (winResult, error) {
 	aws := acquireAlignWS()
 	defer releaseAlignWS(aws)
-	alignWindowWithWS(oldFilt, idx, win, wStart, level, aws)
+	if err := alignWindowWithWSCtx(ctx, oldFilt, idx, win, wStart, level, aws); err != nil {
+		return winResult{}, err
+	}
 
 	var out winResult
 	if len(aws.ctrl) > 0 {
@@ -969,13 +990,133 @@ func alignWindow(oldFilt []byte, idx *oldIndex, win []byte, wStart int, level in
 		out.resMeta = append(out.resMeta, aws.gaps...)
 		out.resMeta = append(out.resMeta, aws.lens...)
 	}
-	return out
+	return out, nil
+}
+
+// alignMultiWindowForTree splits large single files inside DiffDir into fixed windows aligned
+// concurrently across workers, then stitches their control/residual/extra streams into one ZDD1 file record.
+func alignMultiWindowForTree(ctx context.Context, oldFilt []byte, idx *oldIndex, newFilt []byte, level int, workers int) (winResult, error) {
+	winSize := winSizeHigh
+	if level == LevelFast {
+		winSize = winSizeFast
+	}
+	if len(newFilt) <= winSize || workers <= 1 {
+		return alignWindow(ctx, oldFilt, idx, newFilt, 0, level)
+	}
+	nWins := (len(newFilt) + winSize - 1) / winSize
+	type partOut struct {
+		ctrl           []byte
+		gaps           []byte
+		lens           []byte
+		vals           []byte
+		ext            []byte
+		hasFirstAdd    bool
+		firstSeekStart int
+		firstSeekEnd   int
+		firstAddOldPos int
+		endOldCursor   int
+	}
+	parts := make([]partOut, nWins)
+	var fe firstErr
+	var nextW atomic.Uint32
+	nW := min(workers, nWins)
+	var wg sync.WaitGroup
+	wg.Add(nW)
+	for range nW {
+		go func() {
+			defer wg.Done()
+			aws := acquireAlignWS()
+			defer releaseAlignWS(aws)
+			for !fe.Failed() {
+				w := int(nextW.Add(1) - 1)
+				if w >= nWins {
+					return
+				}
+				aws.reset()
+				s := w * winSize
+				e := min(len(newFilt), s+winSize)
+				if err := alignWindowWithWSCtx(ctx, oldFilt, idx, newFilt[s:e], s, level, aws); err != nil {
+					fe.Set(err)
+					return
+				}
+				parts[w] = partOut{
+					ctrl:           bytes.Clone(aws.ctrl),
+					gaps:           bytes.Clone(aws.gaps),
+					lens:           bytes.Clone(aws.lens),
+					vals:           bytes.Clone(aws.vals),
+					ext:            bytes.Clone(aws.ext),
+					hasFirstAdd:    aws.hasFirstAdd,
+					firstSeekStart: aws.firstSeekStart,
+					firstSeekEnd:   aws.firstSeekEnd,
+					firstAddOldPos: aws.firstAddOldPos,
+					endOldCursor:   aws.endOldCursor,
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := fe.Err(); err != nil {
+		return winResult{}, err
+	}
+
+	var totCtrl, totGaps, totLens, totVals, totExt int
+	for w := range parts {
+		totCtrl += len(parts[w].ctrl) + 10
+		totGaps += len(parts[w].gaps)
+		totLens += len(parts[w].lens)
+		totVals += len(parts[w].vals)
+		totExt += len(parts[w].ext)
+	}
+	var out winResult
+	out.ctrl = make([]byte, 0, totCtrl)
+	if totVals > 0 {
+		out.resVals = make([]byte, 0, totVals)
+	}
+	if totExt > 0 {
+		out.extra = make([]byte, 0, totExt)
+	}
+	var allGaps, allLens []byte
+	if totGaps > 0 || totLens > 0 {
+		allGaps = make([]byte, 0, totGaps)
+		allLens = make([]byte, 0, totLens)
+	}
+
+	curOld := 0
+	for w := range parts {
+		pt := &parts[w]
+		if pt.hasFirstAdd && curOld != 0 {
+			out.ctrl = append(out.ctrl, pt.ctrl[:pt.firstSeekStart]...)
+			out.ctrl = appendUvarFast(out.ctrl, zigZagEncode(int64(pt.firstAddOldPos-curOld)))
+			out.ctrl = append(out.ctrl, pt.ctrl[pt.firstSeekEnd:]...)
+		} else {
+			out.ctrl = append(out.ctrl, pt.ctrl...)
+		}
+		if pt.hasFirstAdd {
+			curOld = pt.endOldCursor
+		}
+		allGaps = append(allGaps, pt.gaps...)
+		allLens = append(allLens, pt.lens...)
+		out.resVals = append(out.resVals, pt.vals...)
+		out.extra = append(out.extra, pt.ext...)
+		parts[w] = partOut{}
+	}
+	if len(allGaps) > 0 || len(allLens) > 0 {
+		out.resMeta = make([]byte, 0, 10+len(allGaps)+len(allLens))
+		out.resMeta = putUvar(out.resMeta, uint64(len(allGaps)))
+		out.resMeta = append(out.resMeta, allGaps...)
+		out.resMeta = append(out.resMeta, allLens...)
+	}
+	return out, nil
 }
 
 func alignWindowWithWS(oldFilt []byte, idx *oldIndex, win []byte, wStart int, level int, aws *alignWS) {
+	_ = alignWindowWithWSCtx(nil, oldFilt, idx, win, wStart, level, aws)
+}
+
+func alignWindowWithWSCtx(ctx context.Context, oldFilt []byte, idx *oldIndex, win []byte, wStart int, level int, aws *alignWS) error {
 	wLen := len(win)
 	if wLen == 0 {
-		return
+		return nil
 	}
 	if len(oldFilt) == 0 {
 		aws.ctrl = appendUvarFast(aws.ctrl, 0)
@@ -983,7 +1124,7 @@ func alignWindowWithWS(oldFilt []byte, idx *oldIndex, win []byte, wStart int, le
 		aws.ctrl = appendUvarFast(aws.ctrl, 0)
 		aws.ctrl = appendUvarFast(aws.ctrl, 0)
 		aws.ext = append(aws.ext, win...)
-		return
+		return nil
 	}
 
 	lh := &aws.lh
@@ -1006,11 +1147,19 @@ func alignWindowWithWS(oldFilt []byte, idx *oldIndex, win []byte, wStart int, le
 				aws.gaps, aws.lens, aws.vals,
 			)
 			curOldCursor = addOldPos + addLen
+			aws.endOldCursor = curOldCursor
 		}
 		aws.ctrl = appendUvarFast(aws.ctrl, uint64(addLen))
 		aws.ctrl = appendUvarFast(aws.ctrl, uint64(extraLen))
 		aws.ctrl = appendUvarFast(aws.ctrl, uint64(numRes))
+		seekStart := len(aws.ctrl)
 		aws.ctrl = appendUvarFast(aws.ctrl, zigZagEncode(seekDelta))
+		if addLen > 0 && !aws.hasFirstAdd {
+			aws.hasFirstAdd = true
+			aws.firstSeekStart = seekStart
+			aws.firstSeekEnd = len(aws.ctrl)
+			aws.firstAddOldPos = addOldPos
+		}
 		if extraLen > 0 {
 			eStart := addNewPos + addLen
 			aws.ext = append(aws.ext, win[eStart:eStart+extraLen]...)
@@ -1022,8 +1171,14 @@ func alignWindowWithWS(oldFilt []byte, idx *oldIndex, win []byte, wStart int, le
 	matchLenCur := 0
 	curDip := 0
 	reanchoredAt := -1
+	iterCount := 0
 
 	for scan < wLen {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		oldscore := 0
 		ftStart := scan
 
@@ -1061,9 +1216,40 @@ func alignWindowWithWS(oldFilt []byte, idx *oldIndex, win []byte, wStart int, le
 		resyncStart := scan
 		scsc := scan
 		missStart := scan
+		resumedLast := false
+		cachedOff := 0
+		cachedEnd := -1
+
 		for scan < wLen {
+			iterCount++
+			if (iterCount&4095) == 0 && ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+
+			// If lastoffset itself resumed a >=16-byte exact run after a brief mismatch, immediately
+			// return to the outer fast-track loop without rescanning long suffix matches byte-by-byte.
+			if scan > resyncStart && scan+16 <= wLen {
+				if off := scan + lastoffset; off >= 0 && off+16 <= len(oldFilt) &&
+					binary.LittleEndian.Uint64(oldFilt[off:]) == binary.LittleEndian.Uint64(win[scan:]) &&
+					binary.LittleEndian.Uint64(oldFilt[off+8:]) == binary.LittleEndian.Uint64(win[scan+8:]) {
+					resumedLast = true
+					break
+				}
+			}
+
 			allowLocal := level >= LevelDefault && (scan-missStart) <= 512
-			pos, matchLenCur = idx.findSeed(oldFilt, win, scan, scan+lastoffset, allowLocal, lh)
+			if scan < cachedEnd && scan+cachedOff >= 0 && scan+cachedOff < len(oldFilt) {
+				pos = scan + cachedOff
+				matchLenCur = cachedEnd - scan
+			} else {
+				pos, matchLenCur = idx.findSeed(oldFilt, win, scan, scan+lastoffset, allowLocal, lh)
+				if matchLenCur >= 64 && pos-scan != lastoffset {
+					cachedOff = pos - scan
+					cachedEnd = scan + matchLenCur
+				}
+			}
 
 			// At LevelFast (-1), scan advances by 4 bytes, so check phase offsets 1..3 if needed.
 			if level == LevelFast && matchLenCur < 12 && idx.step > 1 {
@@ -1094,6 +1280,11 @@ func alignWindowWithWS(oldFilt []byte, idx *oldIndex, win []byte, wStart int, le
 				}
 			}
 
+			if pos-scan == lastoffset && matchLenCur >= 16 {
+				resumedLast = true
+				break
+			}
+
 			if matchLenCur >= 8 {
 				missStart = scan
 			}
@@ -1109,7 +1300,10 @@ func alignWindowWithWS(oldFilt []byte, idx *oldIndex, win []byte, wStart int, le
 			}
 
 			stride := 1
-			if level == LevelFast && matchLenCur < 4 {
+			if matchLenCur >= 64 {
+				// Both lastoffset and pos-scan match heavily across [scan..targetSc); skip ahead linearly.
+				stride = min(256, max(8, matchLenCur/4))
+			} else if level == LevelFast && matchLenCur < 4 {
 				stride = 4
 			} else if missRun := scan - missStart; missRun > 512 && matchLenCur < 4 {
 				// Use odd strides coprime to idx.step (2, 4, 8) so all alignment phases are visited.
@@ -1134,6 +1328,10 @@ func alignWindowWithWS(oldFilt []byte, idx *oldIndex, win []byte, wStart int, le
 			if scsc < scan {
 				scsc = scan
 			}
+		}
+
+		if resumedLast {
+			continue
 		}
 
 		shouldEmit := matchLenCur != oldscore || scan == wLen
@@ -1207,6 +1405,7 @@ func alignWindowWithWS(oldFilt []byte, idx *oldIndex, win []byte, wStart int, le
 		extraLen := (wLen - lastscan) - lenf
 		emitStep(lastpos, lastscan, lenf, extraLen)
 	}
+	return nil
 }
 
 // Diff computes a compact, executable-aware ZDP1 binary patch transforming old into new
@@ -1334,7 +1533,9 @@ func Diff(dst, old, new []byte, opts ...Option) ([]byte, error) {
 				releaseAlignWS(singleAWS)
 			}
 		}()
-		alignWindowWithWS(oldFilt, idx, newFilt, 0, cfg.level, singleAWS)
+		if err := alignWindowWithWSCtx(cfg.ctx, oldFilt, idx, newFilt, 0, cfg.level, singleAWS); err != nil {
+			return nil, err
+		}
 		winLens[0] = [5]int{len(singleAWS.ctrl), len(singleAWS.gaps), len(singleAWS.lens), len(singleAWS.vals), len(singleAWS.ext)}
 		ctrlBuf = singleAWS.ctrl
 		gapsBuf = singleAWS.gaps
@@ -1347,16 +1548,13 @@ func Diff(dst, old, new []byte, opts ...Option) ([]byte, error) {
 		newFilt = nil
 	} else {
 		slabs := make([][]byte, nWins)
-		packSlab := func(w int, aws *alignWS) {
-			aws.lh.inited = false
-			aws.ctrl = aws.ctrl[:0]
-			aws.gaps = aws.gaps[:0]
-			aws.lens = aws.lens[:0]
-			aws.vals = aws.vals[:0]
-			aws.ext = aws.ext[:0]
+		packSlab := func(w int, aws *alignWS) error {
+			aws.reset()
 			s := w * winSize
 			e := min(len(newFilt), s+winSize)
-			alignWindowWithWS(oldFilt, idx, newFilt[s:e], s, cfg.level, aws)
+			if err := alignWindowWithWSCtx(cfg.ctx, oldFilt, idx, newFilt[s:e], s, cfg.level, aws); err != nil {
+				return err
+			}
 			cL, gL, lL, vL, eL := len(aws.ctrl), len(aws.gaps), len(aws.lens), len(aws.vals), len(aws.ext)
 			winLens[w] = [5]int{cL, gL, lL, vL, eL}
 			tot := cL + gL + lL + vL + eL
@@ -1369,6 +1567,7 @@ func Diff(dst, old, new []byte, opts ...Option) ([]byte, error) {
 				copy(sb[o:], aws.ext)
 				slabs[w] = sb
 			}
+			return nil
 		}
 
 		var fe firstErr
@@ -1379,7 +1578,10 @@ func Diff(dst, old, new []byte, opts ...Option) ([]byte, error) {
 					releaseAlignWS(aws)
 					return nil, err
 				}
-				packSlab(w, aws)
+				if err := packSlab(w, aws); err != nil {
+					releaseAlignWS(aws)
+					return nil, err
+				}
 			}
 			releaseAlignWS(aws)
 		} else {
@@ -1404,7 +1606,10 @@ func Diff(dst, old, new []byte, opts ...Option) ([]byte, error) {
 						if w >= nWins {
 							return
 						}
-						packSlab(w, aws)
+						if err := packSlab(w, aws); err != nil {
+							fe.Set(err)
+							return
+						}
 					}
 				}()
 			}
@@ -1636,8 +1841,12 @@ func Patch(dst, old, patch []byte, opts ...Option) ([]byte, error) {
 		if !okC || !okG || !okL || !okV || !okE {
 			return nil, ErrCorrupt
 		}
-		if cL > uint64(cfg.maxMemory) || gL > uint64(cfg.maxMemory) || lL > uint64(cfg.maxMemory) ||
-			vL > uint64(newLen) || eL > uint64(newLen) {
+		wSpan := uint64(min(newLen, (i+1)*winSize) - i*winSize)
+		maxCtrlWin := wSpan*12 + 64
+		if cL > uint64(cfg.maxMemory) || cL > maxCtrlWin ||
+			gL > uint64(cfg.maxMemory) || gL > wSpan*5+32 ||
+			lL > uint64(cfg.maxMemory) || lL > wSpan*5+32 ||
+			vL > wSpan || eL > wSpan {
 			return nil, ErrLimitExceeded
 		}
 		pos = p5
@@ -1790,7 +1999,7 @@ func Patch(dst, old, patch []byte, opts ...Option) ([]byte, error) {
 			seekDelta := zigZagDecode(seekU)
 
 			if addLen == 0 {
-				if numResU != 0 || seekDelta != 0 {
+				if extLen == 0 || numResU != 0 || seekDelta != 0 {
 					fe.Set(ErrCorrupt)
 					return
 				}

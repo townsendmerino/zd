@@ -192,6 +192,9 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Restore default OS signal termination immediately after the first Ctrl-C / SIGTERM cancels ctx.
+	stopReset := context.AfterFunc(ctx, stop)
+	defer stopReset()
 
 	if os.Args[1] == "--server" {
 		runServerMode(ctx, os.Args[2:])
@@ -444,6 +447,8 @@ func runServerMode(ctx context.Context, args []string) {
 		zd.WithMaxMemory(clampMaxMemoryMB(*maxMemMB)),
 		zd.WithContext(ctx),
 	}
+	stopStdin := context.AfterFunc(ctx, func() { _ = os.Stdin.Close() })
+	defer stopStdin()
 	if *isRecv {
 		must(ctx, zd.RunReceiver(rem[0], os.Stdin, os.Stdout, opts...))
 	} else {
@@ -457,7 +462,8 @@ func must(ctx context.Context, err error) {
 			fmt.Fprintln(os.Stderr, "zd: interrupted")
 			os.Exit(130)
 		}
-		fmt.Fprintf(os.Stderr, "zd: %v\n", err)
+		msg := strings.TrimPrefix(err.Error(), "zd: ")
+		fmt.Fprintf(os.Stderr, "zd: %s\n", msg)
 		os.Exit(1)
 	}
 }
