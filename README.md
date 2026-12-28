@@ -60,12 +60,12 @@ go install github.com/townsendmerino/zd/cmd/zd@latest
 GOEXPERIMENT=simd go install github.com/townsendmerino/zd/cmd/zd@latest
 ```
 
-**Homebrew (macOS & Linux — once first stable tag is published):**
+**Homebrew (macOS & Linux):**
 ```bash
 brew install --cask townsendmerino/tap/zd
 ```
 
-**Scoop (Windows — once first stable tag is published):**
+**Scoop (Windows):**
 ```powershell
 scoop bucket add townsendmerino https://github.com/townsendmerino/scoop-bucket
 scoop install zd
@@ -185,7 +185,7 @@ zd sync --delete https://cdn.example.com/dist/ ./local-app/
 
 ## Benchmarks (Apple M1 Pro, 8 Cores)
 
-![zd Pareto Frontier vs. Standard C Tools](docs/pareto.svg)
+![zd 4-Panel Pareto Frontier vs. Standard C Tools (bsdiff, xdelta3, zstd, rsync)](docs/pareto.svg)
 
 Reproducible via `GOEXPERIMENT=simd go run ./internal/zdbench` (every output verified bit-for-bit by SHA-256).
 
