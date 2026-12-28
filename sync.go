@@ -148,6 +148,10 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return err
 	}
+	if cleanRoot, cErr := os.OpenRoot(dstDir); cErr == nil {
+		removeStaleStagedDonors(cleanRoot)
+		_ = cleanRoot.Close()
+	}
 
 	oldEntries, err := scanTree(dstDir, false, cfg)
 	if err != nil {
@@ -609,6 +613,12 @@ func runReceiverV2(
 		}
 	}()
 
+	if !cfg.deleteDst {
+		if err := preflightOccupiedDirsInRoot(dstRoot, wantFiles); err != nil {
+			return err
+		}
+	}
+
 	var preloadedBudget uint64
 	maxPreload := uint64(cfg.maxMemory) / 8
 	for oi := range isDonorOld {
@@ -859,8 +869,11 @@ func runReceiverV2(
 			if tk.op != wOpRecipe || streamCompleted[tIdx] || expectedWinOff[tIdx] >= tk.size || winOffU != expectedWinOff[tIdx] {
 				return ErrCorrupt
 			}
-			if winLenU == 0 || winOffU > tk.size || winLenU > tk.size-winOffU || winLenU > uint64(cfg.maxMemory) {
+			if winLenU == 0 || winOffU > tk.size || winLenU > tk.size-winOffU {
 				return ErrCorrupt
+			}
+			if winLenU > uint64(cfg.maxMemory) {
+				return ErrLimitExceeded
 			}
 			isFinal := isFinalByte == 1
 			if isFinal != (winOffU+winLenU == tk.size) {
@@ -1526,6 +1539,12 @@ func runReceiverLegacyV1(
 	}
 
 	baseBytesCache := make(map[int][]byte, len(preloadOld))
+	if !cfg.deleteDst {
+		if err := preflightOccupiedDirsInRoot(dstRoot, wantFiles); err != nil {
+			return err
+		}
+	}
+
 	var preloadedBudget uint64
 	for oi := range preloadOld {
 		sz := oldEntries[oi].Size
@@ -2100,6 +2119,9 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 	batchLimit := uint64(syncWindowBytes)
 	if uint64(cfg.maxMemory)/4 < batchLimit {
 		batchLimit = max(256<<10, uint64(cfg.maxMemory)/4)
+	}
+	if maxBatch := max(uint64(1), uint64(cfg.maxMemory)/2); batchLimit > maxBatch {
+		batchLimit = maxBatch
 	}
 
 	var largeSlideBuf []byte

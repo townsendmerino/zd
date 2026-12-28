@@ -47,8 +47,18 @@ func ParseEndpoint(spec string) (Endpoint, error) {
 	if spec == "" || strings.ContainsRune(spec, 0) {
 		return Endpoint{}, ErrInvalidEndpoint
 	}
-	if strings.HasPrefix(spec, "http://") || strings.HasPrefix(spec, "https://") {
-		return Endpoint{Kind: EndpointHTTP, Path: spec}, nil
+	low := strings.ToLower(spec)
+	if strings.HasPrefix(low, "http://") {
+		return Endpoint{Kind: EndpointHTTP, Path: "http://" + spec[len("http://"):]}, nil
+	}
+	if strings.HasPrefix(low, "https://") {
+		return Endpoint{Kind: EndpointHTTP, Path: "https://" + spec[len("https://"):]}, nil
+	}
+	if schemeSep := strings.Index(spec, "://"); schemeSep >= 0 {
+		firstSlash := strings.IndexByte(spec, '/')
+		if firstSlash == schemeSep+1 {
+			return Endpoint{}, ErrInvalidEndpoint
+		}
 	}
 	if strings.HasPrefix(spec, "/") || strings.HasPrefix(spec, "./") || strings.HasPrefix(spec, "../") || spec == "." || spec == ".." {
 		return Endpoint{Kind: EndpointLocal, Path: spec}, nil

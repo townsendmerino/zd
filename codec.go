@@ -169,7 +169,7 @@ func (l *memLimiter) Acquire(ctx context.Context, n int64) (func(), error) {
 			l.mu.Unlock()
 		})
 	}
-	for !l.aborted && l.used+n > l.limit {
+	for !l.aborted && n > l.limit-l.used {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				l.mu.Unlock()

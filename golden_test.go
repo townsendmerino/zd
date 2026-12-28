@@ -79,8 +79,8 @@ func TestGoldenWireAndCrossISADeterminism(t *testing.T) {
 		wantSHA256 string
 	}{
 		{"patch_l1.zdp", LevelFast, "ce381dadaeb26e8cd5474c305535560266cc7ea8b7002bdb63e4f3efc215c983"},
-		{"patch_l2.zdp", LevelDefault, "7affe536dd8163f67d4350d7a61cdc14bd75e7cb18628688683fd7dc2bbdae49"},
-		{"patch_l3.zdp", LevelBest, "bd71b0f6a95e672595d84da0dda4f33b76ccb2e073c156bd0f60e29abf6e7c5b"},
+		{"patch_l2.zdp", LevelDefault, "6c87867963471f01f6c034434958d423e63bb2ef7f2aed11f0001f4603a58ffd"},
+		{"patch_l3.zdp", LevelBest, "27f39e43ffd6574dcb299d29bae94d11a4c71ad161ebdce48de912f330f42f36"},
 	}
 
 	if *updateGolden {

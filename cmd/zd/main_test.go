@@ -22,7 +22,7 @@ func TestUnsupportedHTTPSyncNamesTheProblem(t *testing.T) {
 		{local, web, "HTTP destination"},
 		{web, web, "HTTP destination"},
 		{ssh, web, "HTTP destination"},
-		{web, ssh, "only be synced to a local path"},
+		{web, ssh, `only be synced to a local path, not "host:/srv"`},
 	} {
 		err := unsupportedHTTPSync(c.src, c.dst)
 		if err == nil || !strings.Contains(err.Error(), c.want) {

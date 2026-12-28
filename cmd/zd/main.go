@@ -466,7 +466,11 @@ func unsupportedHTTPSync(src, dst zd.Endpoint) error {
 	if dst.Kind == zd.EndpointHTTP {
 		return fmt.Errorf("zd sync: cannot write to an HTTP destination %q (HTTP is a read-only source; publish with zd http-index and upload the files)", dst.Path)
 	}
-	return fmt.Errorf("zd sync: an HTTP source can only be synced to a local path, not %q", dst.Path)
+	dstLabel := dst.Path
+	if dst.Kind == zd.EndpointSSH && dst.Host != "" {
+		dstLabel = dst.Host + ":" + dst.Path
+	}
+	return fmt.Errorf("zd sync: an HTTP source can only be synced to a local path, not %q", dstLabel)
 }
 
 func must(ctx context.Context, err error) {
