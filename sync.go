@@ -1,13 +1,15 @@
-// Blind 2-party 2-RTT wire directory synchronization (ZDS1):
-//   - Parallel SHA-256-128 receiver manifest and 0-byte cross-tree move/swap cloning
-//   - Selective adaptive FastCDC (1..8 KiB) block signatures only for modified files
-//   - Solid multi-lane literal delta framing with per-file CRC-32C verification
+// Blind 2-party wire directory synchronization (ZDS1 / ZDS2 streaming extension):
+//   - Parallel SHA-256-128 receiver manifest with 0-byte cross-tree and intra-transfer duplicate cloning
+//   - Selective adaptive FastCDC (1..128 KiB) block signatures only for modified files
+//   - Bounded 16 MiB streaming multi-lane literal batches supporting arbitrarily large multi-GiB files & trees
 package zd
 
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"io/fs"
@@ -15,6 +17,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,13 +25,19 @@ import (
 )
 
 const (
-	syncWireMagic = "ZDS1\x00\x01"
+	syncWireMagic   = "ZDS1\x00\x01"
+	syncPlanV2Magic = "ZDS2\x00\x01"
+	syncAckPayload  = "OK"
 
 	wOpDir       uint8 = 0
 	wOpEmpty     uint8 = 1
 	wOpUnchanged uint8 = 2
 	wOpClone     uint8 = 3
 	wOpRecipe    uint8 = 4
+	wOpSelfClone uint8 = 5
+
+	syncWindowBytes   = 16 << 20
+	syncMaxBatchFiles = 2048
 )
 
 // WireStats summarizes wire byte counts and file operation totals for 2-party sync operations.
@@ -40,6 +49,20 @@ type WireStats struct {
 	FilesCloned    int
 	FilesPatched   int
 	FilesNew       int
+}
+
+type oldChunkLoc struct {
+	oldFileIdx int
+	off        int64
+	len        int
+}
+
+type syncPieceSpec struct {
+	isOld    bool
+	chunkID  int
+	fromText bool
+	litOff   int
+	litLen   int
 }
 
 func writeFrame(ctx context.Context, w io.Writer, raw []byte, level int, allowBWT, allowFilt bool, workers int) error {
@@ -107,7 +130,7 @@ func readFrame(ctx context.Context, r io.Reader, maxMem int64, workers int) ([]b
 	return raw, nil
 }
 
-// RunReceiver executes the destination receiver side of the ZDS1 2-RTT sync protocol over r and w,
+// RunReceiver executes the destination receiver side of the ZDS1/ZDS2 sync protocol over r and w,
 // applying updates safely inside dstDir.
 func RunReceiver(dstDir string, r io.Reader, w io.Writer, opts ...Option) error {
 	cfg := applyOptions(opts)
@@ -168,7 +191,7 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 	}
 	reqOldIdxs := make([]int, int(nReqU))
 	seenReq := make(map[int]bool, int(nReqU))
-	var cacheBudget uint64
+	var sigSpanMemBudget uint64
 
 	for i := range reqOldIdxs {
 		idxU, rp2, okI := readUvar(reqBuf, rp)
@@ -181,10 +204,16 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 		}
 		seenReq[oi] = true
 		sz := oldEntries[oi].Size
-		if sz > uint64(cfg.maxMemory) || cacheBudget > uint64(cfg.maxMemory)-sz {
+		bits := targetCDCBitsForSize(sz)
+		estSpans := (sz >> bits) + 4
+		if estSpans > uint64(cfg.maxMemory)/48 {
 			return ErrLimitExceeded
 		}
-		cacheBudget += sz
+		needMem := estSpans * 48
+		if sigSpanMemBudget > uint64(cfg.maxMemory)-needMem {
+			return ErrLimitExceeded
+		}
+		sigSpanMemBudget += needMem
 		reqOldIdxs[i] = oi
 		rp = rp2
 	}
@@ -199,12 +228,13 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 	}
 	defer dstRoot.Close()
 
-	type oldChunkLoc struct {
-		oldFileIdx int
-		off        int
-		len        int
+	type fileCDCSpan64 struct {
+		off    int64
+		len    int
+		digest [16]byte
 	}
-	fileChunks := make([][]cdcSpan, len(reqOldIdxs))
+	fileChunks := make([][]fileCDCSpan64, len(reqOldIdxs))
+	var actualSpanMem atomic.Int64
 
 	if len(reqOldIdxs) > 0 {
 		var sigFE firstErr
@@ -216,31 +246,39 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 			oi := reqOldIdxs[k]
 			sz := oldEntries[oi].Size
 			bits := targetCDCBitsForSize(sz)
-			avg := 1 << bits
-			spans := make([]cdcSpan, 0, int(sz)/avg+4)
-			if err := streamFastCDCFile(dstRoot, oldEntries[oi].Path, sz, bits, func(off, length int, dg [16]byte) {
-				spans = append(spans, cdcSpan{off: off, len: length, digest: dg})
+			avg := uint64(1) << bits
+			capHint := int(min(sz/avg+4, 1<<16))
+			spans := make([]fileCDCSpan64, 0, capHint)
+			var limitHit bool
+			if err := streamFastCDCFile64(dstRoot, oldEntries[oi].Path, sz, bits, func(off int64, length int, dg [16]byte) {
+				if actualSpanMem.Add(48) > cfg.maxMemory {
+					limitHit = true
+					return
+				}
+				spans = append(spans, fileCDCSpan64{off: off, len: length, digest: dg})
 			}); err != nil {
 				sigFE.Set(err)
+				return
+			}
+			if limitHit {
+				sigFE.Set(ErrLimitExceeded)
 				return
 			}
 			fileChunks[k] = spans
 		}
 		nW := min(cfg.workers, len(reqOldIdxs))
-		ch := make(chan int, len(reqOldIdxs))
-		for k := range reqOldIdxs {
-			ch <- k
-		}
-		close(ch)
+		var nextK atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(nW)
 		for range nW {
 			go func() {
 				defer wg.Done()
-				for k := range ch {
-					if !sigFE.Failed() {
-						chunkOne(k)
+				for {
+					k := int(nextK.Add(1) - 1)
+					if k >= len(reqOldIdxs) || sigFE.Failed() {
+						return
 					}
+					chunkOne(k)
 				}
 			}()
 		}
@@ -275,6 +313,920 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 	if err != nil {
 		return err
 	}
+
+	if bytes.HasPrefix(recipeBuf, []byte(syncPlanV2Magic)) {
+		if err := runReceiverV2(dstRoot, oldEntries, reqOldIdxs, allChunks, recipeBuf, r, w, stats, cfg); err != nil {
+			return err
+		}
+		if stats != nil {
+			stats.RxBytes = rxCount.n.Load()
+			stats.TxBytes = txCount.n.Load()
+			stats.TotalWireBytes = stats.RxBytes + stats.TxBytes
+		}
+		return nil
+	}
+
+	if err := runReceiverLegacyV1(dstRoot, oldEntries, allChunks, recipeBuf, r, stats, cfg); err != nil {
+		return err
+	}
+	if stats != nil {
+		stats.RxBytes = rxCount.n.Load()
+		stats.TxBytes = txCount.n.Load()
+		stats.TotalWireBytes = stats.RxBytes + stats.TxBytes
+	}
+	return nil
+}
+
+func runReceiverV2(
+	dstRoot *os.Root,
+	oldEntries []treeEntry,
+	reqOldIdxs []int,
+	allChunks []oldChunkLoc,
+	manifestBuf []byte,
+	r io.Reader,
+	w io.Writer,
+	stats *WireStats,
+	cfg config,
+) error {
+	dp := len(syncPlanV2Magic)
+	nTgtU, dp, ok := readUvar(manifestBuf, dp)
+	if !ok || nTgtU > 1<<20 || nTgtU > uint64(len(manifestBuf)-dp) {
+		return ErrCorrupt
+	}
+	if int64(nTgtU)*112 > cfg.maxMemory {
+		return ErrLimitExceeded
+	}
+
+	type v2Task struct {
+		op       uint8
+		path     string
+		dirSlash string
+		mode     fs.FileMode
+		modTime  int64
+		size     uint64
+		crc      uint32
+		refIdx   int // oldIdx for wOpClone, donorTargetIdx for wOpSelfClone
+	}
+
+	tasks := make([]v2Task, int(nTgtU))
+	var totalOutputBytes uint64
+	maxOut := cfg.effectiveMaxOutput()
+	pathValidator := newPathOrderValidator(int(nTgtU), cfg.maxMemory)
+
+	oldByPath := make(map[string]int, len(oldEntries))
+	for oi := range oldEntries {
+		if !oldEntries[oi].Mode.IsDir() {
+			oldByPath[oldEntries[oi].Path] = oi
+		}
+	}
+
+	isDonorOld := make(map[int]bool, len(reqOldIdxs))
+	for _, oi := range reqOldIdxs {
+		isDonorOld[oi] = true
+	}
+
+	for i := range tasks {
+		if i&255 == 0 {
+			if err := cfg.ctxErr(); err != nil {
+				return err
+			}
+		}
+		if dp >= len(manifestBuf) {
+			return ErrCorrupt
+		}
+		op := manifestBuf[dp]
+		dp++
+		pLenU, dp2, okP := readUvar(manifestBuf, dp)
+		if !okP || pLenU == 0 || pLenU > 4096 || pLenU > uint64(len(manifestBuf)-dp2) {
+			return ErrCorrupt
+		}
+		relP := string(manifestBuf[dp2 : dp2+int(pLenU)])
+		if !pathValidator.Add(relP, op == wOpDir) {
+			return pathValidator.Err()
+		}
+		dp = dp2 + int(pLenU)
+		modeU, dp3, okM := readUvar(manifestBuf, dp)
+		modZ, dp4, okT := readUvar(manifestBuf, dp3)
+		if !okM || !okT {
+			return ErrCorrupt
+		}
+		dp = dp4
+		tk := v2Task{
+			op:      op,
+			path:    relP,
+			mode:    fs.FileMode(modeU),
+			modTime: zigZagDecode(modZ),
+		}
+		if op != wOpDir {
+			tk.dirSlash = path.Dir(relP)
+		}
+
+		switch op {
+		case wOpDir:
+		case wOpEmpty:
+			if stats != nil {
+				stats.FilesNew++
+			}
+		case wOpUnchanged:
+			if _, exists := oldByPath[relP]; !exists {
+				return ErrCorrupt
+			}
+			if stats != nil {
+				stats.FilesUnchanged++
+			}
+		case wOpClone:
+			if stats != nil {
+				stats.FilesCloned++
+			}
+			szU, dp5, okS := readUvar(manifestBuf, dp)
+			if !okS || dp5+4 > len(manifestBuf) {
+				return ErrCorrupt
+			}
+			if szU > maxOut-totalOutputBytes {
+				return ErrLimitExceeded
+			}
+			totalOutputBytes += szU
+			tk.size = szU
+			tk.crc = binary.LittleEndian.Uint32(manifestBuf[dp5 : dp5+4])
+			dp = dp5 + 4
+			oiU, dp6, okO := readUvar(manifestBuf, dp)
+			if !okO || oiU >= uint64(len(oldEntries)) || oldEntries[int(oiU)].Mode.IsDir() || oldEntries[int(oiU)].Size != szU {
+				return ErrCorrupt
+			}
+			tk.refIdx = int(oiU)
+			isDonorOld[tk.refIdx] = true
+			dp = dp6
+		case wOpRecipe:
+			szU, dp5, okS := readUvar(manifestBuf, dp)
+			if !okS || szU == 0 || dp5+4 > len(manifestBuf) {
+				return ErrCorrupt
+			}
+			if szU > maxOut-totalOutputBytes {
+				return ErrLimitExceeded
+			}
+			totalOutputBytes += szU
+			tk.size = szU
+			tk.crc = binary.LittleEndian.Uint32(manifestBuf[dp5 : dp5+4])
+			dp = dp5 + 4
+		case wOpSelfClone:
+			if stats != nil {
+				stats.FilesCloned++
+			}
+			szU, dp5, okS := readUvar(manifestBuf, dp)
+			if !okS || szU == 0 || dp5+4 > len(manifestBuf) {
+				return ErrCorrupt
+			}
+			if szU > maxOut-totalOutputBytes {
+				return ErrLimitExceeded
+			}
+			totalOutputBytes += szU
+			tk.size = szU
+			tk.crc = binary.LittleEndian.Uint32(manifestBuf[dp5 : dp5+4])
+			dp = dp5 + 4
+			diU, dp6, okD := readUvar(manifestBuf, dp)
+			if !okD || diU >= uint64(i) {
+				return ErrCorrupt
+			}
+			donorTk := &tasks[int(diU)]
+			if donorTk.op == wOpDir || donorTk.op == wOpSelfClone || donorTk.size != szU || donorTk.crc != tk.crc {
+				return ErrCorrupt
+			}
+			tk.refIdx = int(diU)
+			dp = dp6
+		default:
+			return ErrCorrupt
+		}
+		tasks[i] = tk
+	}
+	if dp != len(manifestBuf) {
+		return ErrCorrupt
+	}
+	manifestBuf = nil
+
+	if err := pathValidator.CheckRoot(dstRoot); err != nil {
+		return err
+	}
+
+	wantDirs := make(map[string]bool, len(tasks)/8+8)
+	wantFiles := make(map[string]bool, len(tasks))
+	var dirTasks []v2Task
+	var initialIdxs []int   // wOpEmpty and wOpClone
+	var selfCloneIdxs []int // wOpSelfClone (run after all wOpRecipe stream targets complete)
+	var writeTargetPaths []string
+	var dirsToPrepare []string
+	seenPrepDir := make(map[string]struct{}, len(tasks)/8+8)
+	addPrepDir := func(d string) {
+		if d == "" || d == "." {
+			return
+		}
+		if _, ok := seenPrepDir[d]; !ok {
+			seenPrepDir[d] = struct{}{}
+			dirsToPrepare = append(dirsToPrepare, d)
+		}
+	}
+
+	streamExpected := 0
+	for i := range tasks {
+		tk := &tasks[i]
+		if tk.op == wOpDir {
+			wantDirs[tk.path] = true
+			addPrepDir(tk.path)
+			dirTasks = append(dirTasks, *tk)
+			continue
+		}
+		wantFiles[tk.path] = true
+		if tk.op == wOpUnchanged {
+			if oi, okP := oldByPath[tk.path]; okP && oldEntries[oi].ModTime != tk.modTime {
+				mt := time.Unix(tk.modTime, 0).UTC()
+				_ = dstRoot.Chtimes(filepath.FromSlash(tk.path), mt, mt)
+			}
+			continue
+		}
+		addPrepDir(tk.dirSlash)
+		writeTargetPaths = append(writeTargetPaths, tk.path)
+		switch tk.op {
+		case wOpEmpty, wOpClone:
+			initialIdxs = append(initialIdxs, i)
+		case wOpRecipe:
+			streamExpected++
+		case wOpSelfClone:
+			selfCloneIdxs = append(selfCloneIdxs, i)
+		}
+	}
+
+	overwrittenOld := detectAliasedOverwrites(dstRoot, oldEntries, writeTargetPaths)
+	hasFileConflict := func(rel string) bool {
+		if wantDirs[rel] {
+			return true
+		}
+		for idx := 0; ; {
+			slash := strings.IndexByte(rel[idx:], '/')
+			if slash < 0 {
+				return false
+			}
+			if wantFiles[rel[:idx+slash]] {
+				return true
+			}
+			idx += slash + 1
+		}
+	}
+
+	// Protect any donor file in oldEntries that will be overwritten or removed by type-conflict clearing:
+	// small donors (<= 2 MiB within maxMemory/8) are cached in RAM; large multi-GiB donors are staged at
+	// O(1) zero-copy cost via root-level temporary rename (.zd.donor.<oi>.<rand>.tmp).
+	baseBytesCache := make(map[int][]byte)
+	donorRelPath := make(map[int]string, len(isDonorOld))
+	type stagedDonor struct {
+		origRel string
+		tmpRel  string
+	}
+	var stagedDonors []stagedDonor
+	donorsFinished := false
+	defer func() {
+		for _, sd := range stagedDonors {
+			tmpNat := filepath.FromSlash(sd.tmpRel)
+			if donorsFinished {
+				_ = dstRoot.Remove(tmpNat)
+				continue
+			}
+			origNat := filepath.FromSlash(sd.origRel)
+			if _, lErr := dstRoot.Lstat(origNat); os.IsNotExist(lErr) {
+				if par := path.Dir(sd.origRel); par != "." && par != "" {
+					_ = mkdirAllInRoot(dstRoot, par)
+				}
+				if dstRoot.Rename(tmpNat, origNat) != nil {
+					_ = dstRoot.Remove(tmpNat)
+				}
+			} else {
+				_ = dstRoot.Remove(tmpNat)
+			}
+		}
+	}()
+
+	var preloadedBudget uint64
+	maxPreload := uint64(cfg.maxMemory) / 8
+	for oi := range isDonorOld {
+		origRel := oldEntries[oi].Path
+		donorRelPath[oi] = origRel
+		if !hasFileConflict(origRel) && !overwrittenOld[oi] {
+			continue
+		}
+		sz := oldEntries[oi].Size
+		if sz <= 2<<20 && sz <= maxPreload-preloadedBudget {
+			b, err := readFileInRoot(dstRoot, origRel, sz)
+			if err != nil {
+				return err
+			}
+			baseBytesCache[oi] = b
+			preloadedBudget += sz
+			continue
+		}
+		var rnd [8]byte
+		_, _ = rand.Read(rnd[:])
+		tmpRel := ".zd.donor." + strconv.Itoa(oi) + "." + hex.EncodeToString(rnd[:]) + ".tmp"
+		if par := path.Dir(origRel); par != "." && par != "" {
+			_ = dstRoot.Chmod(filepath.FromSlash(par), 0o755)
+		}
+		if err := dstRoot.Rename(filepath.FromSlash(origRel), filepath.FromSlash(tmpRel)); err != nil {
+			return err
+		}
+		donorRelPath[oi] = tmpRel
+		stagedDonors = append(stagedDonors, stagedDonor{origRel: origRel, tmpRel: tmpRel})
+	}
+
+	if err := clearTypeConflictsInRoot(dstRoot, wantDirs, wantFiles, cfg.deleteDst); err != nil {
+		return err
+	}
+	aliasTracker, err := canonicalizeAliasesInRoot(dstRoot, wantDirs, wantFiles)
+	if err != nil {
+		return err
+	}
+	if err := prepareDirsInRoot(dstRoot, dirsToPrepare, aliasTracker); err != nil {
+		return err
+	}
+
+	memSem := newMemLimiter(cfg.maxMemory)
+	if preloadedBudget > 0 && !memSem.Reserve(int64(preloadedBudget)) {
+		return ErrLimitExceeded
+	}
+
+	// Phase A1: Execute wOpEmpty and wOpClone (from oldEntries) in parallel.
+	if len(initialIdxs) > 0 {
+		var initFE firstErr
+		runInit := func(tIdx int) {
+			if err := cfg.ctxErr(); err != nil {
+				initFE.Set(err)
+				return
+			}
+			tk := &tasks[tIdx]
+			if tk.op == wOpEmpty {
+				if err := writeFileInPreparedDir(dstRoot, tk.dirSlash, tk.path, nil, tk.mode, tk.modTime, aliasTracker); err != nil {
+					initFE.Set(err)
+				}
+				return
+			}
+			if pre, okC := baseBytesCache[tk.refIdx]; okC {
+				if uint64(len(pre)) != tk.size || crc32c(pre) != tk.crc {
+					initFE.Set(ErrChecksum)
+					return
+				}
+				if err := writeFileInPreparedDir(dstRoot, tk.dirSlash, tk.path, pre, tk.mode, tk.modTime, aliasTracker); err != nil {
+					initFE.Set(err)
+				}
+				return
+			}
+			crc, cErr := copyFileInPreparedDir(dstRoot, donorRelPath[tk.refIdx], tk.size, dstRoot, tk.dirSlash, tk.path, tk.mode, tk.modTime, aliasTracker)
+			if cErr != nil {
+				initFE.Set(cErr)
+				return
+			}
+			if crc != tk.crc {
+				_ = dstRoot.Remove(filepath.FromSlash(tk.path))
+				initFE.Set(ErrChecksum)
+			}
+		}
+		if len(initialIdxs) == 1 || cfg.workers <= 1 {
+			for _, tIdx := range initialIdxs {
+				runInit(tIdx)
+				if err := initFE.Err(); err != nil {
+					return err
+				}
+			}
+		} else {
+			nW := min(cfg.workers, len(initialIdxs))
+			var nextI atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(nW)
+			for range nW {
+				go func() {
+					defer wg.Done()
+					for {
+						pos := int(nextI.Add(1) - 1)
+						if pos >= len(initialIdxs) || initFE.Failed() {
+							return
+						}
+						runInit(initialIdxs[pos])
+					}
+				}()
+			}
+			wg.Wait()
+			if err := initFE.Err(); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Phase A2: Receive and reconstruct streaming batches (Frames 5..K) until EOF batch (NumRecords == 0).
+	streamCompleted := make([]bool, len(tasks))
+	streamDoneCount := 0
+
+	type activeStreamFile struct {
+		targetIdx int
+		tmpNative string
+		f         *os.File
+		written   uint64
+		crc       uint32
+		hadHit    bool
+	}
+	var openLarge *activeStreamFile
+	defer func() {
+		if openLarge != nil {
+			_ = openLarge.f.Close()
+			_ = dstRoot.Remove(openLarge.tmpNative)
+		}
+	}()
+
+	var largeWinScratch []byte
+
+	type batchRec struct {
+		targetIdx int
+		winOff    uint64
+		winLen    int
+		isFinal   bool
+		hadOld    bool
+		pieces    []syncPieceSpec
+	}
+
+	assembleBuffer := func(dst []byte, pieces []syncPieceSpec, textLits, binLits []byte) error {
+		type diskSpan struct {
+			dstOff int
+			srcOff int64
+			length int
+		}
+		var diskSpans map[int][]diskSpan
+		cur := 0
+		for _, pc := range pieces {
+			if pc.isOld {
+				loc := allChunks[pc.chunkID]
+				if pre, okC := baseBytesCache[loc.oldFileIdx]; okC {
+					copy(dst[cur:cur+loc.len], pre[int(loc.off):int(loc.off)+loc.len])
+				} else {
+					if diskSpans == nil {
+						diskSpans = make(map[int][]diskSpan, 2)
+					}
+					diskSpans[loc.oldFileIdx] = append(diskSpans[loc.oldFileIdx], diskSpan{
+						dstOff: cur,
+						srcOff: loc.off,
+						length: loc.len,
+					})
+				}
+				cur += loc.len
+			} else if pc.fromText {
+				copy(dst[cur:cur+pc.litLen], textLits[pc.litOff:pc.litOff+pc.litLen])
+				cur += pc.litLen
+			} else {
+				copy(dst[cur:cur+pc.litLen], binLits[pc.litOff:pc.litOff+pc.litLen])
+				cur += pc.litLen
+			}
+		}
+		for oi, spans := range diskSpans {
+			f, oErr := dstRoot.Open(filepath.FromSlash(donorRelPath[oi]))
+			if oErr != nil {
+				return oErr
+			}
+			for _, sp := range spans {
+				if _, rErr := f.ReadAt(dst[sp.dstOff:sp.dstOff+sp.length], sp.srcOff); rErr != nil {
+					_ = f.Close()
+					return rErr
+				}
+			}
+			_ = f.Close()
+		}
+		return nil
+	}
+
+	for {
+		if err := cfg.ctxErr(); err != nil {
+			return err
+		}
+		batchCtrl, err := readFrame(cfg.ctx, r, cfg.maxMemory, cfg.workers)
+		if err != nil {
+			return err
+		}
+		cp := 0
+		nRecU, cp, ok := readUvar(batchCtrl, cp)
+		if !ok {
+			return ErrCorrupt
+		}
+		if nRecU == 0 {
+			if cp != len(batchCtrl) {
+				return ErrCorrupt
+			}
+			break
+		}
+		if nRecU > 1<<20 || nRecU > uint64(len(batchCtrl)-cp) {
+			return ErrCorrupt
+		}
+
+		batchText, err := readFrame(cfg.ctx, r, cfg.maxMemory, cfg.workers)
+		if err != nil {
+			return err
+		}
+		batchBin, err := readFrame(cfg.ctx, r, cfg.maxMemory, cfg.workers)
+		if err != nil {
+			return err
+		}
+
+		recs := make([]batchRec, int(nRecU))
+		tCur, bCur := 0, 0
+		var batchPiecesMem int64
+		var singleIdxs []int
+		var multiIdxs []int
+
+		for rIdx := range recs {
+			tIdxU, cp2, okT := readUvar(batchCtrl, cp)
+			winOffU, cp3, okO := readUvar(batchCtrl, cp2)
+			winLenU, cp4, okL := readUvar(batchCtrl, cp3)
+			if !okT || !okO || !okL || tIdxU >= uint64(len(tasks)) || cp4 >= len(batchCtrl) {
+				return ErrCorrupt
+			}
+			isFinalByte := batchCtrl[cp4]
+			if isFinalByte > 1 {
+				return ErrCorrupt
+			}
+			cp = cp4 + 1
+			tIdx := int(tIdxU)
+			tk := &tasks[tIdx]
+			if tk.op != wOpRecipe || streamCompleted[tIdx] {
+				return ErrCorrupt
+			}
+			if winLenU == 0 || winOffU > tk.size || winLenU > tk.size-winOffU || winLenU > uint64(cfg.maxMemory) {
+				return ErrCorrupt
+			}
+			isFinal := isFinalByte == 1
+			if isFinal != (winOffU+winLenU == tk.size) {
+				return ErrCorrupt
+			}
+
+			nPiecesU, cp5, okN := readUvar(batchCtrl, cp)
+			if !okN || nPiecesU == 0 || nPiecesU > 1<<20 || nPiecesU > uint64((len(batchCtrl)-cp5)/2+1) {
+				return ErrCorrupt
+			}
+			batchPiecesMem += int64(nPiecesU) * 40
+			if batchPiecesMem > cfg.maxMemory {
+				return ErrLimitExceeded
+			}
+			cp = cp5
+
+			winLen := int(winLenU)
+			pieces := make([]syncPieceSpec, int(nPiecesU))
+			sumLen := 0
+			hadOld := false
+			for pIdx := range pieces {
+				if cp >= len(batchCtrl) {
+					return ErrCorrupt
+				}
+				tag := batchCtrl[cp]
+				cp++
+				switch tag {
+				case 0:
+					cidU, cp6, okC := readUvar(batchCtrl, cp)
+					if !okC || cidU >= uint64(len(allChunks)) {
+						return ErrCorrupt
+					}
+					cp = cp6
+					cl := allChunks[int(cidU)]
+					if cl.len <= 0 || cl.len > winLen-sumLen {
+						return ErrCorrupt
+					}
+					pieces[pIdx] = syncPieceSpec{isOld: true, chunkID: int(cidU), litLen: cl.len}
+					sumLen += cl.len
+					hadOld = true
+				case 1:
+					lU, cp6, okS := readUvar(batchCtrl, cp)
+					if !okS || lU == 0 || lU > uint64(len(batchText)-tCur) || int(lU) > winLen-sumLen {
+						return ErrCorrupt
+					}
+					cp = cp6
+					pieces[pIdx] = syncPieceSpec{fromText: true, litOff: tCur, litLen: int(lU)}
+					tCur += int(lU)
+					sumLen += int(lU)
+				case 2:
+					lU, cp6, okS := readUvar(batchCtrl, cp)
+					if !okS || lU == 0 || lU > uint64(len(batchBin)-bCur) || int(lU) > winLen-sumLen {
+						return ErrCorrupt
+					}
+					cp = cp6
+					pieces[pIdx] = syncPieceSpec{fromText: false, litOff: bCur, litLen: int(lU)}
+					bCur += int(lU)
+					sumLen += int(lU)
+				default:
+					return ErrCorrupt
+				}
+			}
+			if sumLen != winLen {
+				return ErrCorrupt
+			}
+
+			recs[rIdx] = batchRec{
+				targetIdx: tIdx,
+				winOff:    winOffU,
+				winLen:    winLen,
+				isFinal:   isFinal,
+				hadOld:    hadOld,
+				pieces:    pieces,
+			}
+			if winOffU == 0 && isFinal {
+				singleIdxs = append(singleIdxs, rIdx)
+			} else {
+				multiIdxs = append(multiIdxs, rIdx)
+			}
+		}
+		if cp != len(batchCtrl) || tCur != len(batchText) || bCur != len(batchBin) {
+			return ErrCorrupt
+		}
+		batchCtrl = nil
+
+		// Reconstruct complete single-window files in parallel across workers.
+		if len(singleIdxs) > 0 {
+			for _, rIdx := range singleIdxs {
+				tIdx := recs[rIdx].targetIdx
+				if openLarge != nil && openLarge.targetIdx == tIdx {
+					return ErrCorrupt
+				}
+				if streamCompleted[tIdx] {
+					return ErrCorrupt
+				}
+				streamCompleted[tIdx] = true
+				streamDoneCount++
+				if stats != nil {
+					if recs[rIdx].hadOld {
+						stats.FilesPatched++
+					} else {
+						stats.FilesNew++
+					}
+				}
+			}
+
+			var batchFE firstErr
+			setBatchErr := func(e error) {
+				if e != nil {
+					batchFE.Set(e)
+					memSem.Abort()
+				}
+			}
+			runSingle := func(rIdx int) {
+				if err := cfg.ctxErr(); err != nil {
+					setBatchErr(err)
+					return
+				}
+				rec := &recs[rIdx]
+				tk := &tasks[rec.targetIdx]
+				relMem, aErr := memSem.Acquire(cfg.ctx, int64(rec.winLen))
+				if aErr != nil {
+					setBatchErr(aErr)
+					return
+				}
+				defer relMem()
+
+				out := make([]byte, rec.winLen)
+				if err := assembleBuffer(out, rec.pieces, batchText, batchBin); err != nil {
+					setBatchErr(err)
+					return
+				}
+				if crc32c(out) != tk.crc {
+					setBatchErr(ErrChecksum)
+					return
+				}
+				if err := writeFileInPreparedDir(dstRoot, tk.dirSlash, tk.path, out, tk.mode, tk.modTime, aliasTracker); err != nil {
+					setBatchErr(err)
+				}
+			}
+
+			if len(singleIdxs) == 1 || cfg.workers <= 1 {
+				for _, rIdx := range singleIdxs {
+					runSingle(rIdx)
+					if err := batchFE.Err(); err != nil {
+						return err
+					}
+				}
+			} else {
+				nW := min(cfg.workers, len(singleIdxs))
+				var nextS atomic.Int64
+				var wg sync.WaitGroup
+				wg.Add(nW)
+				for range nW {
+					go func() {
+						defer wg.Done()
+						for {
+							pos := int(nextS.Add(1) - 1)
+							if pos >= len(singleIdxs) || batchFE.Failed() {
+								return
+							}
+							runSingle(singleIdxs[pos])
+						}
+					}()
+				}
+				wg.Wait()
+				if err := batchFE.Err(); err != nil {
+					return err
+				}
+			}
+		}
+
+		// Stream multi-window large files sequentially into a sibling temporary file with bounded window RAM.
+		for _, rIdx := range multiIdxs {
+			rec := &recs[rIdx]
+			tk := &tasks[rec.targetIdx]
+			maxMultiWin := max(syncWindowBytes*2, 32<<20)
+			if int64(maxMultiWin) > cfg.maxMemory {
+				maxMultiWin = int(cfg.maxMemory)
+			}
+			if rec.winLen > maxMultiWin {
+				return ErrLimitExceeded
+			}
+
+			if rec.winOff == 0 {
+				if openLarge != nil {
+					return ErrCorrupt
+				}
+				perm := tk.mode.Perm()
+				if perm == 0 {
+					perm = 0o644
+				}
+				tmpNative := filepath.FromSlash(randomTempName(tk.dirSlash))
+				f, oErr := dstRoot.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+				if oErr != nil && os.IsPermission(oErr) && tk.dirSlash != "." && tk.dirSlash != "" {
+					_ = dstRoot.Chmod(filepath.FromSlash(tk.dirSlash), 0o755)
+					f, oErr = dstRoot.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+				}
+				if oErr != nil {
+					return oErr
+				}
+				openLarge = &activeStreamFile{
+					targetIdx: rec.targetIdx,
+					tmpNative: tmpNative,
+					f:         f,
+				}
+			} else if openLarge == nil || openLarge.targetIdx != rec.targetIdx || openLarge.written != rec.winOff {
+				return ErrCorrupt
+			}
+
+			if rec.hadOld {
+				openLarge.hadHit = true
+			}
+			if cap(largeWinScratch) < rec.winLen {
+				largeWinScratch = make([]byte, rec.winLen)
+			}
+			winBuf := largeWinScratch[:rec.winLen]
+			if err := assembleBuffer(winBuf, rec.pieces, batchText, batchBin); err != nil {
+				return err
+			}
+			openLarge.crc = updateCRC32C(openLarge.crc, winBuf)
+			if _, wErr := openLarge.f.Write(winBuf); wErr != nil {
+				return wErr
+			}
+			openLarge.written += uint64(rec.winLen)
+
+			if rec.isFinal {
+				curLarge := openLarge
+				openLarge = nil
+				if curLarge.written != tk.size || curLarge.crc != tk.crc {
+					_ = curLarge.f.Close()
+					_ = dstRoot.Remove(curLarge.tmpNative)
+					return ErrChecksum
+				}
+				perm := tk.mode.Perm()
+				if perm == 0 {
+					perm = 0o644
+				}
+				if curLarge.f.Chmod(perm) != nil {
+					_ = dstRoot.Chmod(curLarge.tmpNative, perm)
+				}
+				if cErr := curLarge.f.Close(); cErr != nil {
+					_ = dstRoot.Remove(curLarge.tmpNative)
+					return cErr
+				}
+				mt := time.Unix(tk.modTime, 0).UTC()
+				_ = dstRoot.Chtimes(curLarge.tmpNative, mt, mt)
+
+				dstNative := filepath.FromSlash(tk.path)
+				if aliasTracker != nil && !aliasTracker.isKnownFile(tk.path) {
+					if stEx, lErr := dstRoot.Lstat(dstNative); lErr == nil && stEx.Mode().IsRegular() {
+						_ = dstRoot.Remove(curLarge.tmpNative)
+						return ErrCorrupt
+					}
+				}
+				if rErr := dstRoot.Rename(curLarge.tmpNative, dstNative); rErr != nil {
+					if stEx, sErr := dstRoot.Lstat(dstNative); sErr == nil && stEx.Mode().IsRegular() {
+						_ = dstRoot.Chmod(dstNative, 0o644)
+						if rErr2 := dstRoot.Rename(curLarge.tmpNative, dstNative); rErr2 == nil {
+							rErr = nil
+						}
+					}
+					if rErr != nil {
+						_ = dstRoot.Remove(curLarge.tmpNative)
+						return rErr
+					}
+				}
+				streamCompleted[rec.targetIdx] = true
+				streamDoneCount++
+				if stats != nil {
+					if curLarge.hadHit {
+						stats.FilesPatched++
+					} else {
+						stats.FilesNew++
+					}
+				}
+			}
+		}
+	}
+
+	if openLarge != nil || streamDoneCount != streamExpected {
+		return ErrCorrupt
+	}
+	largeWinScratch = nil
+	baseBytesCache = nil
+
+	// Remove staged overwritten old donor files now that all old-donor reads are complete.
+	donorsFinished = true
+	for _, sd := range stagedDonors {
+		_ = dstRoot.Remove(filepath.FromSlash(sd.tmpRel))
+	}
+	stagedDonors = nil
+
+	// Phase B: Execute intra-sync duplicate clones (wOpSelfClone) in parallel from completed targets.
+	if len(selfCloneIdxs) > 0 {
+		var scFE firstErr
+		runSelfClone := func(tIdx int) {
+			if err := cfg.ctxErr(); err != nil {
+				scFE.Set(err)
+				return
+			}
+			tk := &tasks[tIdx]
+			donorPath := tasks[tk.refIdx].path
+			crc, cErr := copyFileInPreparedDir(dstRoot, donorPath, tk.size, dstRoot, tk.dirSlash, tk.path, tk.mode, tk.modTime, aliasTracker)
+			if cErr != nil {
+				scFE.Set(cErr)
+				return
+			}
+			if crc != tk.crc {
+				_ = dstRoot.Remove(filepath.FromSlash(tk.path))
+				scFE.Set(ErrChecksum)
+			}
+		}
+		if len(selfCloneIdxs) == 1 || cfg.workers <= 1 {
+			for _, tIdx := range selfCloneIdxs {
+				runSelfClone(tIdx)
+				if err := scFE.Err(); err != nil {
+					return err
+				}
+			}
+		} else {
+			nW := min(cfg.workers, len(selfCloneIdxs))
+			var nextSC atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(nW)
+			for range nW {
+				go func() {
+					defer wg.Done()
+					for {
+						pos := int(nextSC.Add(1) - 1)
+						if pos >= len(selfCloneIdxs) || scFE.Failed() {
+							return
+						}
+						runSelfClone(selfCloneIdxs[pos])
+					}
+				}()
+			}
+			wg.Wait()
+			if err := scFE.Err(); err != nil {
+				return err
+			}
+		}
+	}
+
+	if cfg.deleteDst {
+		if err := pruneDestinationRoot(dstRoot, wantDirs, wantFiles, true); err != nil {
+			return err
+		}
+	}
+
+	for i := len(dirTasks) - 1; i >= 0; i-- {
+		nativeDir := filepath.FromSlash(dirTasks[i].path)
+		if perm := dirTasks[i].mode.Perm(); perm != 0 {
+			_ = dstRoot.Chmod(nativeDir, perm)
+		}
+		mt := time.Unix(dirTasks[i].modTime, 0).UTC()
+		_ = dstRoot.Chtimes(nativeDir, mt, mt)
+	}
+	if err := cfg.ctxErr(); err != nil {
+		return err
+	}
+
+	// Send final completion ACK after all disk writes, clones, prunes, and metadata updates succeed.
+	return writeFrame(cfg.ctx, w, []byte(syncAckPayload), LevelFast, false, false, 1)
+}
+
+func runReceiverLegacyV1(
+	dstRoot *os.Root,
+	oldEntries []treeEntry,
+	allChunks []oldChunkLoc,
+	recipeBuf []byte,
+	r io.Reader,
+	stats *WireStats,
+	cfg config,
+) error {
 	textLits, err := readFrame(cfg.ctx, r, cfg.maxMemory, cfg.workers)
 	if err != nil {
 		return err
@@ -296,13 +1248,6 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 		return ErrLimitExceeded
 	}
 
-	type pieceSpec struct {
-		isOld    bool
-		chunkID  int
-		fromText bool
-		litOff   int
-		litLen   int
-	}
 	type applyTask struct {
 		op       uint8
 		path     string
@@ -312,7 +1257,7 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 		size     int
 		crc      uint32
 		oldIdx   int
-		pieces   []pieceSpec
+		pieces   []syncPieceSpec
 	}
 	tasks := make([]applyTask, int(nTgtU))
 	tCur, bCur := 0, 0
@@ -418,7 +1363,7 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 				return ErrLimitExceeded
 			}
 			dp = dp6
-			pieces := make([]pieceSpec, int(nPiecesU))
+			pieces := make([]syncPieceSpec, int(nPiecesU))
 			sumLen := 0
 			hadOldPiece := false
 			for pIdx := range pieces {
@@ -438,7 +1383,7 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 					if cl.len <= 0 || cl.len > tk.size-sumLen {
 						return ErrCorrupt
 					}
-					pieces[pIdx] = pieceSpec{isOld: true, chunkID: int(cidU), litLen: cl.len}
+					pieces[pIdx] = syncPieceSpec{isOld: true, chunkID: int(cidU), litLen: cl.len}
 					sumLen += cl.len
 					hadOldPiece = true
 				case 1:
@@ -447,7 +1392,7 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 						return ErrCorrupt
 					}
 					dp = dp7
-					pieces[pIdx] = pieceSpec{fromText: true, litOff: tCur, litLen: int(lU)}
+					pieces[pIdx] = syncPieceSpec{fromText: true, litOff: tCur, litLen: int(lU)}
 					tCur += int(lU)
 					sumLen += int(lU)
 				case 2:
@@ -456,7 +1401,7 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 						return ErrCorrupt
 					}
 					dp = dp7
-					pieces[pIdx] = pieceSpec{fromText: false, litOff: bCur, litLen: int(lU)}
+					pieces[pIdx] = syncPieceSpec{fromText: false, litOff: bCur, litLen: int(lU)}
 					bCur += int(lU)
 					sumLen += int(lU)
 				default:
@@ -653,7 +1598,7 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 
 			type diskSpan struct {
 				dstOff int
-				srcOff int
+				srcOff int64
 				length int
 			}
 			var diskSpans map[int][]diskSpan
@@ -663,7 +1608,7 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 				if pc.isOld {
 					loc := allChunks[pc.chunkID]
 					if pre, okC := baseBytesCache[loc.oldFileIdx]; okC {
-						copy(out[cur:cur+loc.len], pre[loc.off:loc.off+loc.len])
+						copy(out[cur:cur+loc.len], pre[int(loc.off):int(loc.off)+loc.len])
 					} else {
 						if diskSpans == nil {
 							diskSpans = make(map[int][]diskSpan, 2)
@@ -691,7 +1636,7 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 					return
 				}
 				for _, sp := range spans {
-					if _, rErr := f.ReadAt(out[sp.dstOff:sp.dstOff+sp.length], int64(sp.srcOff)); rErr != nil {
+					if _, rErr := f.ReadAt(out[sp.dstOff:sp.dstOff+sp.length], sp.srcOff); rErr != nil {
 						_ = f.Close()
 						releaseMem()
 						setApplyErr(rErr)
@@ -724,20 +1669,18 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 		}
 	} else {
 		nW := min(cfg.workers, len(fileTaskIdxs))
-		ch := make(chan int, len(fileTaskIdxs))
-		for _, tIdx := range fileTaskIdxs {
-			ch <- tIdx
-		}
-		close(ch)
+		var nextT atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(nW)
 		for range nW {
 			go func() {
 				defer wg.Done()
-				for tIdx := range ch {
-					if !applyFE.Failed() {
-						runTask(tIdx)
+				for {
+					pos := int(nextT.Add(1) - 1)
+					if pos >= len(fileTaskIdxs) || applyFE.Failed() {
+						return
 					}
+					runTask(fileTaskIdxs[pos])
 				}
 			}()
 		}
@@ -761,19 +1704,11 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 		mt := time.Unix(dirTasks[i].modTime, 0).UTC()
 		_ = dstRoot.Chtimes(nativeDir, mt, mt)
 	}
-	if err := cfg.ctxErr(); err != nil {
-		return err
-	}
-	if stats != nil {
-		stats.RxBytes = rxCount.n.Load()
-		stats.TxBytes = txCount.n.Load()
-		stats.TotalWireBytes = stats.RxBytes + stats.TxBytes
-	}
-	return nil
+	return cfg.ctxErr()
 }
 
-// RunSender executes the source sender side of the ZDS1 2-RTT sync protocol over r and w,
-// optionally recording transfer and file operation statistics in stats.
+// RunSender executes the source sender side of the ZDS1/ZDS2 sync protocol over r and w,
+// streaming modified and new content in bounded 16 MiB multi-core compressed batches.
 func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts ...Option) error {
 	cfg := applyOptions(opts)
 	if err := cfg.ctxErr(); err != nil {
@@ -873,36 +1808,81 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 	}
 	manBuf = nil
 
+	type targetHeaderPlan struct {
+		op     uint8
+		refIdx int
+	}
+	hdrPlans := make([]targetHeaderPlan, len(newEntries))
+	byNewDigest := make(map[fileDigestKey]int)
+
 	reqSet := make(map[int]bool)
 	var reqList []int
+	var reqSpanMem uint64
 	addReq := func(oi int) {
-		if !reqSet[oi] && oldEntries[oi].Size >= 256 {
-			reqSet[oi] = true
-			reqList = append(reqList, oi)
+		if reqSet[oi] || oldEntries[oi].Size < 256 {
+			return
 		}
+		sz := oldEntries[oi].Size
+		bits := targetCDCBitsForSize(sz)
+		needMem := ((sz >> bits) + 4) * 48
+		if reqSpanMem+needMem > uint64(cfg.maxMemory)/2 {
+			return
+		}
+		reqSpanMem += needMem
+		reqSet[oi] = true
+		reqList = append(reqList, oi)
 	}
 
-	var recipeIdxs []int
-	var recipeTotalBytes uint64
+	var streamTargetIdxs []int
 	for i := range newEntries {
 		ne := &newEntries[i]
-		if ne.Mode.IsDir() || ne.Size == 0 {
+		if ne.Mode.IsDir() {
+			hdrPlans[i] = targetHeaderPlan{op: wOpDir}
+			continue
+		}
+		if ne.Size == 0 {
+			if sameI, okP := byPath[ne.Path]; okP && !oldEntries[sameI].Mode.IsDir() &&
+				oldEntries[sameI].Size == 0 &&
+				oldEntries[sameI].Mode.Perm() == ne.Mode.Perm() && oldEntries[sameI].ModTime == ne.ModTime {
+				hdrPlans[i] = targetHeaderPlan{op: wOpUnchanged}
+				if stats != nil {
+					stats.FilesUnchanged++
+				}
+			} else {
+				hdrPlans[i] = targetHeaderPlan{op: wOpEmpty}
+				if stats != nil {
+					stats.FilesNew++
+				}
+			}
 			continue
 		}
 		if sameI, okP := byPath[ne.Path]; okP && !oldEntries[sameI].Mode.IsDir() &&
 			oldEntries[sameI].Size == ne.Size && oldEntries[sameI].Digest == ne.Digest &&
 			oldEntries[sameI].Mode.Perm() == ne.Mode.Perm() && oldEntries[sameI].ModTime == ne.ModTime {
+			hdrPlans[i] = targetHeaderPlan{op: wOpUnchanged}
+			if stats != nil {
+				stats.FilesUnchanged++
+			}
 			continue
 		}
-		k := fileDigestKey{size: ne.Size, digest: ne.Digest}
-		if _, exact := byDigest[k]; exact {
+		if oi, exact := byDigest[fileDigestKey{size: ne.Size, digest: ne.Digest}]; exact {
+			hdrPlans[i] = targetHeaderPlan{op: wOpClone, refIdx: oi}
+			if stats != nil {
+				stats.FilesCloned++
+			}
 			continue
 		}
-		if ne.Size > uint64(cfg.maxMemory) || recipeTotalBytes > uint64(cfg.maxMemory)-ne.Size {
-			return ErrLimitExceeded
+		newKey := fileDigestKey{size: ne.Size, crc: ne.CRC32, digest: ne.Digest}
+		if donorIdx, dup := byNewDigest[newKey]; dup {
+			hdrPlans[i] = targetHeaderPlan{op: wOpSelfClone, refIdx: donorIdx}
+			if stats != nil {
+				stats.FilesCloned++
+			}
+			continue
 		}
-		recipeTotalBytes += ne.Size
-		recipeIdxs = append(recipeIdxs, i)
+		byNewDigest[newKey] = i
+		hdrPlans[i] = targetHeaderPlan{op: wOpRecipe}
+		streamTargetIdxs = append(streamTargetIdxs, i)
 		if oi, samePath := byPath[ne.Path]; samePath {
 			addReq(oi)
 		} else {
@@ -911,6 +1891,10 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 			}
 		}
 	}
+
+	byDigest = nil
+	byNewDigest = nil
+	byBase = nil
 
 	var reqBuf []byte
 	reqBuf = putUvar(reqBuf, uint64(len(reqList)))
@@ -922,51 +1906,8 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 	}
 	reqBuf = nil
 
-	srcRoot, err := os.OpenRoot(srcDir)
-	if err != nil {
-		return err
-	}
-	defer srcRoot.Close()
-
-	// Load only wOpRecipe files from srcRoot in parallel while waiting for receiver sigBuf.
-	var loadFE firstErr
-	var loadWG sync.WaitGroup
-	if len(recipeIdxs) > 0 {
-		nW := min(cfg.workers, len(recipeIdxs))
-		ch := make(chan int, len(recipeIdxs))
-		for _, idx := range recipeIdxs {
-			ch <- idx
-		}
-		close(ch)
-		loadWG.Add(nW)
-		for range nW {
-			go func() {
-				defer loadWG.Done()
-				for idx := range ch {
-					if loadFE.Failed() {
-						return
-					}
-					if err := cfg.ctxErr(); err != nil {
-						loadFE.Set(err)
-						return
-					}
-					b, rErr := readFileInRoot(srcRoot, newEntries[idx].Path, newEntries[idx].Size)
-					if rErr != nil {
-						loadFE.Set(rErr)
-						return
-					}
-					newEntries[idx].Data = b
-				}
-			}()
-		}
-	}
-
 	sigBuf, err := readFrame(cfg.ctx, r, cfg.maxMemory, cfg.workers)
-	loadWG.Wait()
 	if err != nil {
-		return err
-	}
-	if err := loadFE.Err(); err != nil {
 		return err
 	}
 	if err := cfg.ctxErr(); err != nil {
@@ -1013,67 +1954,53 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 	}
 	sigBuf = nil
 
+	// Emit Frame 4: ZDS2 lightweight target manifest header (0 literal payload bytes).
+	manifestBuf := make([]byte, 0, len(newEntries)*36+16)
+	manifestBuf = append(manifestBuf, syncPlanV2Magic...)
+	manifestBuf = putUvar(manifestBuf, uint64(len(newEntries)))
+	for i := range newEntries {
+		ne := &newEntries[i]
+		hp := &hdrPlans[i]
+		manifestBuf = append(manifestBuf, hp.op)
+		manifestBuf = putUvar(manifestBuf, uint64(len(ne.Path)))
+		manifestBuf = append(manifestBuf, ne.Path...)
+		manifestBuf = putUvar(manifestBuf, uint64(ne.Mode))
+		manifestBuf = putUvar(manifestBuf, zigZagEncode(ne.ModTime))
+
+		switch hp.op {
+		case wOpClone, wOpSelfClone:
+			manifestBuf = putUvar(manifestBuf, ne.Size)
+			var c4 [4]byte
+			binary.LittleEndian.PutUint32(c4[:], ne.CRC32)
+			manifestBuf = append(manifestBuf, c4[:]...)
+			manifestBuf = putUvar(manifestBuf, uint64(hp.refIdx))
+		case wOpRecipe:
+			manifestBuf = putUvar(manifestBuf, ne.Size)
+			var c4 [4]byte
+			binary.LittleEndian.PutUint32(c4[:], ne.CRC32)
+			manifestBuf = append(manifestBuf, c4[:]...)
+		}
+	}
+	hdrPlans = nil
+	if err := writeFrame(cfg.ctx, w, manifestBuf, cfg.level, true, false, cfg.workers); err != nil {
+		return err
+	}
+	manifestBuf = nil
+
+	srcRoot, err := os.OpenRoot(srcDir)
+	if err != nil {
+		return err
+	}
+	defer srcRoot.Close()
+
 	type senderPiece struct {
 		isOld    bool
 		chunkID  int
 		fromText bool
 		data     []byte
 	}
-	type senderPlan struct {
-		op     uint8
-		oldIdx int
-		hadHit bool
-		pieces []senderPiece
-	}
-	plans := make([]senderPlan, len(newEntries))
-	var planFE firstErr
 
-	planOne := func(idx int) {
-		if err := cfg.ctxErr(); err != nil {
-			planFE.Set(err)
-			return
-		}
-		ne := &newEntries[idx]
-		if ne.Mode.IsDir() {
-			plans[idx] = senderPlan{op: wOpDir}
-			return
-		}
-		if ne.Size == 0 {
-			if oi, okP := byPath[ne.Path]; okP && !oldEntries[oi].Mode.IsDir() && oldEntries[oi].Size == 0 &&
-				oldEntries[oi].Mode.Perm() == ne.Mode.Perm() && oldEntries[oi].ModTime == ne.ModTime {
-				plans[idx] = senderPlan{op: wOpUnchanged}
-			} else {
-				plans[idx] = senderPlan{op: wOpEmpty}
-			}
-			return
-		}
-
-		if sameI, okP := byPath[ne.Path]; okP && !oldEntries[sameI].Mode.IsDir() &&
-			oldEntries[sameI].Size == ne.Size && oldEntries[sameI].Digest == ne.Digest &&
-			oldEntries[sameI].Mode.Perm() == ne.Mode.Perm() && oldEntries[sameI].ModTime == ne.ModTime {
-			plans[idx] = senderPlan{op: wOpUnchanged}
-			return
-		}
-		k := fileDigestKey{size: ne.Size, digest: ne.Digest}
-		if oi, okD := byDigest[k]; okD {
-			plans[idx] = senderPlan{op: wOpClone, oldIdx: oi}
-			return
-		}
-
-		isTxt := isTextLike(ne.Data)
-		if len(chunkMap) == 0 || ne.Size < 256 {
-			plans[idx] = senderPlan{
-				op:     wOpRecipe,
-				pieces: []senderPiece{{isOld: false, fromText: isTxt, data: ne.Data}},
-			}
-			return
-		}
-
-		bits := targetCDCBitsForSize(ne.Size)
-		if oi, samePath := byPath[ne.Path]; samePath && oldEntries[oi].Size >= 256 {
-			bits = targetCDCBitsForSize(oldEntries[oi].Size)
-		}
-		spans := splitFastCDC(ne.Data, bits)
+	buildPiecesFromSpans := func(windowData []byte, spans []cdcSpan, isTxt bool) ([]senderPiece, bool) {
 		var pieces []senderPiece
 		litRunStart := -1
 		litRunEnd := 0
@@ -1084,7 +2011,7 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 				pieces = append(pieces, senderPiece{
 					isOld:    false,
 					fromText: isTxt,
-					data:     ne.Data[litRunStart:litRunEnd],
+					data:     windowData[litRunStart:litRunEnd],
 				})
 				litRunStart = -1
 			}
@@ -1104,142 +2031,339 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 			}
 		}
 		flushLit()
-		plans[idx] = senderPlan{op: wOpRecipe, hadHit: hadHit, pieces: pieces}
+		return pieces, hadHit
 	}
 
-	if len(newEntries) <= 1 || cfg.workers <= 1 {
-		for i := range newEntries {
-			planOne(i)
-			if err := planFE.Err(); err != nil {
-				return err
-			}
-		}
-	} else {
-		nW := min(cfg.workers, len(newEntries))
-		ch := make(chan int, len(newEntries))
-		for i := range newEntries {
-			ch <- i
-		}
-		close(ch)
-		var wg sync.WaitGroup
-		wg.Add(nW)
-		for range nW {
-			go func() {
-				defer wg.Done()
-				for i := range ch {
-					if !planFE.Failed() {
-						planOne(i)
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		if err := planFE.Err(); err != nil {
+	flushBatch := func(ctrl, textLits, binLits []byte) error {
+		if err := cfg.ctxErr(); err != nil {
 			return err
 		}
+		specs3 := []rawStreamSpec{
+			{data: ctrl, allowBWT: true, allowFilter: false},
+			{data: textLits, allowBWT: true, allowFilter: false},
+			{data: binLits, allowBWT: false, allowFilter: true},
+		}
+		comp3, cErr := compressStreams(specs3, cfg.level, cfg.workers, nil, cfg.ctx)
+		if cErr != nil {
+			return cErr
+		}
+		if err := writePrecompressedFrame(w, len(ctrl), comp3[0]); err != nil {
+			return err
+		}
+		if err := writePrecompressedFrame(w, len(textLits), comp3[1]); err != nil {
+			return err
+		}
+		return writePrecompressedFrame(w, len(binLits), comp3[2])
 	}
 
-	var totalTextLit, totalBinLit int
-	for i := range plans {
-		for _, pc := range plans[i].pieces {
-			if !pc.isOld {
-				if pc.fromText {
-					totalTextLit += len(pc.data)
-				} else {
-					totalBinLit += len(pc.data)
-				}
+	appendRecord := func(ctrl, textLits, binLits []byte, targetIdx int, winOff uint64, winLen int, isFinal bool, pieces []senderPiece) ([]byte, []byte, []byte) {
+		ctrl = putUvar(ctrl, uint64(targetIdx))
+		ctrl = putUvar(ctrl, winOff)
+		ctrl = putUvar(ctrl, uint64(winLen))
+		if isFinal {
+			ctrl = append(ctrl, 1)
+		} else {
+			ctrl = append(ctrl, 0)
+		}
+		ctrl = putUvar(ctrl, uint64(len(pieces)))
+		for _, pc := range pieces {
+			if pc.isOld {
+				ctrl = append(ctrl, 0)
+				ctrl = putUvar(ctrl, uint64(pc.chunkID))
+			} else if pc.fromText {
+				ctrl = append(ctrl, 1)
+				ctrl = putUvar(ctrl, uint64(len(pc.data)))
+				textLits = append(textLits, pc.data...)
+			} else {
+				ctrl = append(ctrl, 2)
+				ctrl = putUvar(ctrl, uint64(len(pc.data)))
+				binLits = append(binLits, pc.data...)
 			}
 		}
+		return ctrl, textLits, binLits
 	}
-	recipeBuf := make([]byte, 0, len(newEntries)*32+16)
-	textLits := make([]byte, 0, totalTextLit)
-	binLits := make([]byte, 0, totalBinLit)
-	recipeBuf = putUvar(recipeBuf, uint64(len(newEntries)))
-	for i := range newEntries {
-		ne := &newEntries[i]
-		pl := &plans[i]
-		recipeBuf = append(recipeBuf, pl.op)
-		recipeBuf = putUvar(recipeBuf, uint64(len(ne.Path)))
-		recipeBuf = append(recipeBuf, ne.Path...)
-		recipeBuf = putUvar(recipeBuf, uint64(ne.Mode))
-		recipeBuf = putUvar(recipeBuf, zigZagEncode(ne.ModTime))
 
-		switch pl.op {
-		case wOpUnchanged:
-			if stats != nil {
-				stats.FilesUnchanged++
+	batchLimit := uint64(syncWindowBytes)
+	if uint64(cfg.maxMemory)/4 < batchLimit {
+		batchLimit = max(256<<10, uint64(cfg.maxMemory)/4)
+	}
+
+	var largeSlideBuf []byte
+
+	for pos := 0; pos < len(streamTargetIdxs); {
+		if err := cfg.ctxErr(); err != nil {
+			return err
+		}
+		firstIdx := streamTargetIdxs[pos]
+		firstEntry := &newEntries[firstIdx]
+
+		// Case 1: Group consecutive small/medium files (each <= batchLimit) up to batchLimit total bytes.
+		if firstEntry.Size <= batchLimit {
+			endPos := pos + 1
+			groupBytes := firstEntry.Size
+			for endPos < len(streamTargetIdxs) && (endPos-pos) < syncMaxBatchFiles {
+				nxtSz := newEntries[streamTargetIdxs[endPos]].Size
+				if nxtSz > batchLimit || groupBytes+nxtSz > batchLimit {
+					break
+				}
+				groupBytes += nxtSz
+				endPos++
 			}
-		case wOpEmpty:
-			if stats != nil {
+			group := streamTargetIdxs[pos:endPos]
+
+			type smallFilePlan struct {
+				hadHit    bool
+				pieces    []senderPiece
+				textBytes int
+				binBytes  int
+			}
+			gPlans := make([]smallFilePlan, len(group))
+			var gFE firstErr
+
+			planSmall := func(g int) {
+				if err := cfg.ctxErr(); err != nil {
+					gFE.Set(err)
+					return
+				}
+				tIdx := group[g]
+				ne := &newEntries[tIdx]
+				data, rErr := readFileInRoot(srcRoot, ne.Path, ne.Size)
+				if rErr != nil {
+					gFE.Set(rErr)
+					return
+				}
+				isTxt := isTextLike(data)
+				var pieces []senderPiece
+				var hadHit bool
+				if len(chunkMap) == 0 || ne.Size < 256 {
+					pieces = []senderPiece{{isOld: false, fromText: isTxt, data: data}}
+				} else {
+					bits := targetCDCBitsForSize(ne.Size)
+					if oi, samePath := byPath[ne.Path]; samePath && oldEntries[oi].Size >= 256 {
+						bits = targetCDCBitsForSize(oldEntries[oi].Size)
+					}
+					spans := splitFastCDC(data, bits)
+					pieces, hadHit = buildPiecesFromSpans(data, spans, isTxt)
+				}
+				var tBytes, bBytes int
+				for _, pc := range pieces {
+					if !pc.isOld {
+						if pc.fromText {
+							tBytes += len(pc.data)
+						} else {
+							bBytes += len(pc.data)
+						}
+					}
+				}
+				gPlans[g] = smallFilePlan{hadHit: hadHit, pieces: pieces, textBytes: tBytes, binBytes: bBytes}
+			}
+
+			if len(group) == 1 || cfg.workers <= 1 {
+				for g := range group {
+					planSmall(g)
+					if err := gFE.Err(); err != nil {
+						return err
+					}
+				}
+			} else {
+				nW := min(cfg.workers, len(group))
+				var nextG atomic.Int64
+				var wg sync.WaitGroup
+				wg.Add(nW)
+				for range nW {
+					go func() {
+						defer wg.Done()
+						for {
+							g := int(nextG.Add(1) - 1)
+							if g >= len(group) || gFE.Failed() {
+								return
+							}
+							planSmall(g)
+						}
+					}()
+				}
+				wg.Wait()
+				if err := gFE.Err(); err != nil {
+					return err
+				}
+			}
+
+			var totT, totB int
+			for g := range gPlans {
+				totT += gPlans[g].textBytes
+				totB += gPlans[g].binBytes
+				if stats != nil {
+					if gPlans[g].hadHit {
+						stats.FilesPatched++
+					} else {
+						stats.FilesNew++
+					}
+				}
+			}
+
+			ctrl := putUvar(make([]byte, 0, len(group)*24+8), uint64(len(group)))
+			textLits := make([]byte, 0, totT)
+			binLits := make([]byte, 0, totB)
+			for g, tIdx := range group {
+				ctrl, textLits, binLits = appendRecord(ctrl, textLits, binLits, tIdx, 0, int(newEntries[tIdx].Size), true, gPlans[g].pieces)
+				gPlans[g].pieces = nil
+			}
+			gPlans = nil
+
+			if err := flushBatch(ctrl, textLits, binLits); err != nil {
+				return err
+			}
+			pos = endPos
+			continue
+		}
+
+		// Case 2: Stream large / multi-GiB file in bounded windows without loading the file into memory.
+		f, oErr := srcRoot.Open(filepath.FromSlash(firstEntry.Path))
+		if oErr != nil {
+			return oErr
+		}
+		st, sErr := f.Stat()
+		if sErr != nil {
+			_ = f.Close()
+			return sErr
+		}
+		if !st.Mode().IsRegular() || uint64(st.Size()) != firstEntry.Size {
+			_ = f.Close()
+			return fmt.Errorf("zd: concurrent file size change on %q", firstEntry.Path)
+		}
+
+		bits := targetCDCBitsForSize(firstEntry.Size)
+		if oi, samePath := byPath[firstEntry.Path]; samePath && oldEntries[oi].Size >= 256 {
+			bits = targetCDCBitsForSize(oldEntries[oi].Size)
+		}
+		maxC := (1 << bits) << 2
+		winCap := int(batchLimit) + maxC
+		if cap(largeSlideBuf) < winCap {
+			largeSlideBuf = make([]byte, winCap)
+		}
+		buf := largeSlideBuf[:winCap]
+
+		var totalRead uint64
+		var winOff uint64
+		var runningCRC uint32
+		valid := 0
+		eof := false
+		decidedText := false
+		isTxt := false
+		hadAnyHit := false
+
+		for winOff < firstEntry.Size {
+			for valid < int(batchLimit)+maxC && !eof {
+				n, rErr := f.Read(buf[valid:])
+				if n > 0 {
+					runningCRC = updateCRC32C(runningCRC, buf[valid:valid+n])
+					valid += n
+					totalRead += uint64(n)
+					if totalRead > firstEntry.Size {
+						_ = f.Close()
+						return fmt.Errorf("zd: concurrent file growth on %q", firstEntry.Path)
+					}
+				}
+				if rErr == io.EOF {
+					eof = true
+					break
+				}
+				if rErr != nil {
+					_ = f.Close()
+					return rErr
+				}
+			}
+			if eof && totalRead != firstEntry.Size {
+				_ = f.Close()
+				return fmt.Errorf("zd: concurrent file truncation on %q", firstEntry.Path)
+			}
+			if valid == 0 {
+				break
+			}
+			if !decidedText {
+				isTxt = isTextLike(buf[:min(valid, 8192)])
+				decidedText = true
+			}
+
+			var pieces []senderPiece
+			var consumeLen int
+			if len(chunkMap) == 0 {
+				consumeLen = min(valid, int(batchLimit))
+				if eof && valid <= int(batchLimit)+maxC {
+					consumeLen = valid
+				}
+				pieces = []senderPiece{{isOld: false, fromText: isTxt, data: buf[:consumeLen]}}
+			} else {
+				spans, consumed := splitFastCDCStream(buf[:valid], bits, eof)
+				if consumed == 0 {
+					consumeLen = valid
+					pieces = []senderPiece{{isOld: false, fromText: isTxt, data: buf[:consumeLen]}}
+				} else {
+					var hit bool
+					pieces, hit = buildPiecesFromSpans(buf[:consumed], spans, isTxt)
+					if hit {
+						hadAnyHit = true
+					}
+					consumeLen = consumed
+				}
+			}
+
+			isFinal := (winOff + uint64(consumeLen)) == firstEntry.Size
+			if isFinal && runningCRC != firstEntry.CRC32 {
+				_ = f.Close()
+				return fmt.Errorf("zd: concurrent file modification while streaming %q", firstEntry.Path)
+			}
+
+			var totT, totB int
+			for _, pc := range pieces {
+				if !pc.isOld {
+					if pc.fromText {
+						totT += len(pc.data)
+					} else {
+						totB += len(pc.data)
+					}
+				}
+			}
+			ctrl := putUvar(make([]byte, 0, len(pieces)*8+24), 1)
+			textLits := make([]byte, 0, totT)
+			binLits := make([]byte, 0, totB)
+			ctrl, textLits, binLits = appendRecord(ctrl, textLits, binLits, firstIdx, winOff, consumeLen, isFinal, pieces)
+
+			if err := flushBatch(ctrl, textLits, binLits); err != nil {
+				_ = f.Close()
+				return err
+			}
+
+			if consumeLen < valid {
+				copy(buf, buf[consumeLen:valid])
+			}
+			valid -= consumeLen
+			winOff += uint64(consumeLen)
+		}
+		_ = f.Close()
+		if stats != nil {
+			if hadAnyHit {
+				stats.FilesPatched++
+			} else {
 				stats.FilesNew++
 			}
-		case wOpClone:
-			if stats != nil {
-				stats.FilesCloned++
-			}
-			recipeBuf = putUvar(recipeBuf, ne.Size)
-			var c4 [4]byte
-			binary.LittleEndian.PutUint32(c4[:], ne.CRC32)
-			recipeBuf = append(recipeBuf, c4[:]...)
-			recipeBuf = putUvar(recipeBuf, uint64(pl.oldIdx))
-		case wOpRecipe:
-			if stats != nil {
-				if pl.hadHit {
-					stats.FilesPatched++
-				} else {
-					stats.FilesNew++
-				}
-			}
-			recipeBuf = putUvar(recipeBuf, ne.Size)
-			var c4 [4]byte
-			binary.LittleEndian.PutUint32(c4[:], ne.CRC32)
-			recipeBuf = append(recipeBuf, c4[:]...)
-			recipeBuf = putUvar(recipeBuf, uint64(len(pl.pieces)))
-			for _, pc := range pl.pieces {
-				if pc.isOld {
-					recipeBuf = append(recipeBuf, 0)
-					recipeBuf = putUvar(recipeBuf, uint64(pc.chunkID))
-				} else if pc.fromText {
-					recipeBuf = append(recipeBuf, 1)
-					recipeBuf = putUvar(recipeBuf, uint64(len(pc.data)))
-					textLits = append(textLits, pc.data...)
-				} else {
-					recipeBuf = append(recipeBuf, 2)
-					recipeBuf = putUvar(recipeBuf, uint64(len(pc.data)))
-					binLits = append(binLits, pc.data...)
-				}
-			}
-			pl.pieces = nil
-			ne.Data = nil
 		}
+		pos++
 	}
+	largeSlideBuf = nil
 
-	plans = nil
-	newEntries = nil
-	oldEntries = nil
-	chunkMap = nil
-
-	recipeLen, textLen, binLen := len(recipeBuf), len(textLits), len(binLits)
-	specs3 := []rawStreamSpec{
-		{data: recipeBuf, allowBWT: true, allowFilter: false},
-		{data: textLits, allowBWT: true, allowFilter: false},
-		{data: binLits, allowBWT: false, allowFilter: true},
+	// Send 1-byte EOF batch terminator (NumRecords = 0) and wait for receiver completion ACK.
+	if err := writeFrame(cfg.ctx, w, []byte{0}, LevelFast, false, false, 1); err != nil {
+		return err
 	}
-	recipeBuf, textLits, binLits = nil, nil, nil
-	comp3, err := compressStreams(specs3, cfg.level, cfg.workers, nil, cfg.ctx)
+	ackBuf, err := readFrame(cfg.ctx, r, 1024, 1)
 	if err != nil {
 		return err
 	}
+	if string(ackBuf) != syncAckPayload {
+		return ErrCorrupt
+	}
 
-	if err := writePrecompressedFrame(w, recipeLen, comp3[0]); err != nil {
-		return err
-	}
-	if err := writePrecompressedFrame(w, textLen, comp3[1]); err != nil {
-		return err
-	}
-	if err := writePrecompressedFrame(w, binLen, comp3[2]); err != nil {
-		return err
-	}
 	if stats != nil {
 		stats.RxBytes = rxCount.n.Load()
 		stats.TxBytes = txCount.n.Load()
@@ -1259,7 +2383,7 @@ func (cw *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// SyncWire synchronizes srcDir into dstDir in-process over bidirectional pipes using the ZDS1 2-RTT protocol.
+// SyncWire synchronizes srcDir into dstDir in-process over bidirectional pipes using the ZDS1/ZDS2 protocol.
 func SyncWire(srcDir, dstDir string, opts ...Option) (WireStats, error) {
 	cfg := applyOptions(opts)
 	if err := cfg.ctxErr(); err != nil {

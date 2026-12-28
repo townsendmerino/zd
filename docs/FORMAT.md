@@ -88,17 +88,16 @@ Magic: `"ZDD1\x00\x01"` (6 bytes).
 
 ---
 
-## 3. Blind 2-Party Wire Sync Protocol (`ZDS1`)
+## 3. Blind 2-Party Wire Sync Protocol (`ZDS1` / `ZDS2` Streaming Batches)
 
-Magic: `"ZDS1\x00\x01"` (6 bytes). Framed packets carry `{RawLen uint32 LE, CompLen uint32 LE, CompressedSubStream[CompLen]}` across **6 frames in 2 round trips**:
+Handshake Magic: `"ZDS1\x00\x01"` (6 bytes). Framed packets carry `{RawLen uint32 LE, CompLen uint32 LE, CompressedSubStream[CompLen]}`:
 
 1. **Frame 1 (Receiver → Sender — Destination Tree Manifest):** `{Magic "ZDS1\x00\x01", NumOld uvarint}` followed by sorted entries `{PathLen uvarint, Path, Mode uvarint, ModTimeUnix zvarint, [if file: Size uvarint, SHA256_128[16]]}`.
-2. **Frame 2 (Sender → Receiver — Selective Signature Request):** `{NumReq uvarint, OldFileIdx[NumReq] uvarint}` requesting block signatures *only* for modified candidate base files (`>= 256 B`; unchanged files and cross-tree moves/renames/swaps require **zero** block signatures).
-3. **Frame 3 (Receiver → Sender — Adaptive FastCDC Signatures):** `{NumReq uvarint}` lists of `{NumSpans uvarint, Spans[{ChunkLen uvarint, SHA256_128[16]}]}` using normalized Gear-hash FastCDC (`1..8 KiB` target chunk size scaled by file size), implicitly assigning sequential `0`-based global `ChunkID`s.
-4. **Frames 4, 5, 6 (Sender → Receiver — Recipe + Solid Text & Binary Literal Lanes):**
-   - **Frame 4 (`recipeBuf`):** `{NumTargets uvarint}` sorted target instructions, each prefixed by `{Op uint8, PathLen uvarint, Path[PathLen], Mode uvarint, ModTimeUnix zvarint}` (`Mode` as Go `io/fs.FileMode`), followed by op-specific fields: `wOpDir (0)`, `wOpEmpty (1)`, `wOpUnchanged (2)`, `wOpClone (3)` `{Size uvarint, CRC32C uint32 LE, OldIdx uvarint}`, and `wOpRecipe (4)` `{Size uvarint, CRC32C uint32 LE, NumPieces uvarint, Pieces}` mixing `{tag=0, GlobalChunkID uvarint}` local donor chunk references with non-empty `{tag=1, TextLitLen uvarint}` and `{tag=2, BinLitLen uvarint}` spans.
-   - **Frame 5 (`textLits`):** Solid BWT/rANS-compressed UTF-8/text literal stream.
-   - **Frame 6 (`binLits`):** Solid EXE-filtered rANS/LZ-compressed binary literal stream.
+2. **Frame 2 (Sender → Receiver — Selective Signature Request):** `{NumReq uvarint, OldFileIdx[NumReq] uvarint}` requesting block signatures *only* for modified candidate base files (`>= 256 B`; unchanged files and cross-tree or intra-transfer clones require **zero** block signatures).
+3. **Frame 3 (Receiver → Sender — Adaptive FastCDC Signatures):** `{NumReq uvarint}` lists of `{NumSpans uvarint, Spans[{ChunkLen uvarint, SHA256_128[16]}]}` using normalized Gear-hash FastCDC (`1..128 KiB` target chunk size scaled by file size), implicitly assigning sequential `0`-based global `ChunkID`s.
+4. **Frame 4 (Sender → Receiver — `ZDS2\x00\x01` Target Manifest Header):** `{Magic "ZDS2\x00\x01", NumTargets uvarint}` sorted target instructions `{Op uint8, PathLen uvarint, Path[PathLen], Mode uvarint, ModTimeUnix zvarint}` followed by op-specific metadata: `wOpDir (0)`, `wOpEmpty (1)`, `wOpUnchanged (2)`, `wOpClone (3)` `{Size uvarint, CRC32C uint32 LE, OldIdx uvarint}`, `wOpRecipe (4)` `{Size uvarint, CRC32C uint32 LE}`, and `wOpSelfClone (5)` `{Size uvarint, CRC32C uint32 LE, DonorTargetIdx uvarint}` (`DonorTargetIdx < TargetIdx`, cloning duplicate new files locally for `0` wire bytes). *(Receivers remain backward-compatible with single-batch `ZDS1\x00\x01` recipe frames.)*
+5. **Frames 5..K (Sender → Receiver — Bounded `16 MiB` Streaming Batches):** Repeats `{batchCtrl, textLits, binLits}` frame triplets until a 1-byte EOF `batchCtrl` (`NumRecords = 0`), where each record encodes `{TargetIdx uvarint, WindowOff uvarint, WindowLen uvarint, IsFinal uint8, NumPieces uvarint, Pieces}` mixing `{tag=0, GlobalChunkID uvarint}` donor chunks with `{tag=1, TextLitLen uvarint}` and `{tag=2, BinLitLen uvarint}` literal runs.
+6. **Completion ACK Frame (Receiver → Sender):** `{Payload "OK"}` emitted after all target files, `wOpSelfClone`s, `--delete` prunes, and directory metadata updates commit cleanly on disk.
 
 ---
 

@@ -771,9 +771,54 @@ func splitFastCDC(data []byte, targetBits uint) []cdcSpan {
 	return out
 }
 
+// splitFastCDCStream chunks data using normalized FastCDC; when eof is false it stops once
+// fewer than maxChunk bytes remain so callers can slide the unconsumed tail into the next read
+// window while producing bit-identical cut points to a full-file splitFastCDC pass.
+func splitFastCDCStream(data []byte, targetBits uint, eof bool) ([]cdcSpan, int) {
+	n := len(data)
+	if n == 0 {
+		return nil, 0
+	}
+	avg := 1 << targetBits
+	minC := max(256, avg>>2)
+	maxC := avg << 2
+	if !eof && n < maxC {
+		return nil, 0
+	}
+	maskS := ((uint64(1) << (targetBits + 1)) - 1) << (64 - (targetBits + 1))
+	maskL := ((uint64(1) << (targetBits - 1)) - 1) << (64 - (targetBits - 1))
+
+	out := make([]cdcSpan, 0, n/avg+2)
+	pos := 0
+	for pos < n {
+		rem := n - pos
+		if !eof && rem < maxC {
+			break
+		}
+		if rem <= minC {
+			out = append(out, cdcSpan{off: pos, len: rem, digest: digest128(data[pos:])})
+			pos = n
+			break
+		}
+		limit := min(n, pos+maxC)
+		cut := findFastCDCCut(data, pos, minC, avg, limit, maskS, maskL)
+		out = append(out, cdcSpan{off: pos, len: cut - pos, digest: digest128(data[pos:cut])})
+		pos = cut
+	}
+	return out, pos
+}
+
 // streamFastCDCFile chunks relPath inside root with bit-identical cut points to splitFastCDC
 // using a pooled sliding buffer without loading the entire file into memory.
 func streamFastCDCFile(root *os.Root, relPath string, expectedSize uint64, targetBits uint, fn func(off, length int, dg [16]byte)) error {
+	return streamFastCDCFile64(root, relPath, expectedSize, targetBits, func(off int64, length int, dg [16]byte) {
+		fn(int(off), length, dg)
+	})
+}
+
+// streamFastCDCFile64 chunks relPath inside root using 64-bit file offsets so multi-GiB files
+// stream safely across both 64-bit and 32-bit platforms.
+func streamFastCDCFile64(root *os.Root, relPath string, expectedSize uint64, targetBits uint, fn func(off int64, length int, dg [16]byte)) error {
 	if expectedSize == 0 {
 		return nil
 	}
@@ -808,12 +853,12 @@ func streamFastCDCFile(root *os.Root, relPath string, expectedSize uint64, targe
 		for pos < n {
 			rem := n - pos
 			if rem <= minC {
-				fn(pos, rem, digest128(data[pos:]))
+				fn(int64(pos), rem, digest128(data[pos:]))
 				break
 			}
 			limit := min(n, pos+maxC)
 			cut := findFastCDCCut(data, pos, minC, avg, limit, maskS, maskL)
-			fn(pos, cut-pos, digest128(data[pos:cut]))
+			fn(int64(pos), cut-pos, digest128(data[pos:cut]))
 			pos = cut
 		}
 		return nil
@@ -837,7 +882,7 @@ func streamFastCDCFile(root *os.Root, relPath string, expectedSize uint64, targe
 	}
 
 	valid := 0
-	baseOff := 0
+	var baseOff int64
 	var totalRead uint64
 	eof := false
 
@@ -876,24 +921,24 @@ func streamFastCDCFile(root *os.Root, relPath string, expectedSize uint64, targe
 				break
 			}
 			if rem <= minC {
-				fn(baseOff+pos, rem, digest128(buf[pos:valid]))
+				fn(baseOff+int64(pos), rem, digest128(buf[pos:valid]))
 				pos = valid
 				break
 			}
 			limit := min(valid, pos+maxC)
 			cut := findFastCDCCut(buf, pos, minC, avg, limit, maskS, maskL)
-			fn(baseOff+pos, cut-pos, digest128(buf[pos:cut]))
+			fn(baseOff+int64(pos), cut-pos, digest128(buf[pos:cut]))
 			pos = cut
 		}
 		if pos == valid {
-			baseOff += valid
+			baseOff += int64(valid)
 			valid = 0
 			if eof {
 				break
 			}
 		} else if pos > 0 {
 			copy(buf, buf[pos:valid])
-			baseOff += pos
+			baseOff += int64(pos)
 			valid -= pos
 		}
 	}
@@ -906,9 +951,17 @@ func targetCDCBitsForSize(sz uint64) uint {
 		return 10
 	case sz < 1<<20:
 		return 12
-	default:
+	case sz < 32<<20:
 		return 13
+	case sz < 256<<20:
+		return 15
+	default:
+		return 17
 	}
+}
+
+func isInternalStagingRel(rel string) bool {
+	return rel == HTTPManifestName || strings.HasPrefix(rel, ".zd.donor.")
 }
 
 func randomTempName(dirSlash string) string {
@@ -984,17 +1037,41 @@ func renameViaTempInRoot(root *os.Root, dirSlash, oldNative, newNative string) e
 // or by a case-insensitive / Unicode-normalizing (NFC/NFD) alias on the destination filesystem.
 func detectAliasedOverwrites(dstRoot *os.Root, oldEntries []treeEntry, targetPaths []string) []bool {
 	overwritten := make([]bool, len(oldEntries))
+	if len(oldEntries) == 0 || len(targetPaths) == 0 {
+		return overwritten
+	}
 	oldByPath := make(map[string]int, len(oldEntries))
-	oldByDir := make(map[string][]int)
 	for i := range oldEntries {
-		if oldEntries[i].Mode.IsDir() {
+		if !oldEntries[i].Mode.IsDir() {
+			oldByPath[oldEntries[i].Path] = i
+		}
+	}
+	var nonExactTargets []string
+	for _, tp := range targetPaths {
+		if oi, exact := oldByPath[tp]; exact {
+			overwritten[oi] = true
+		} else {
+			nonExactTargets = append(nonExactTargets, tp)
+		}
+	}
+	if len(nonExactTargets) == 0 {
+		return overwritten
+	}
+
+	oldByDir := make(map[string][]int)
+	unmatchedTotal := 0
+	for i := range oldEntries {
+		if oldEntries[i].Mode.IsDir() || overwritten[i] {
 			continue
 		}
-		p := oldEntries[i].Path
-		oldByPath[p] = i
-		d := strings.ToLower(path.Dir(p))
+		d := strings.ToLower(path.Dir(oldEntries[i].Path))
 		oldByDir[d] = append(oldByDir[d], i)
+		unmatchedTotal++
 	}
+	if unmatchedTotal == 0 {
+		return overwritten
+	}
+
 	oldInfoCache := make(map[int]fs.FileInfo)
 	getOldInfo := func(oi int) fs.FileInfo {
 		if fi, ok := oldInfoCache[oi]; ok {
@@ -1008,11 +1085,7 @@ func detectAliasedOverwrites(dstRoot *os.Root, oldEntries []treeEntry, targetPat
 		return fi
 	}
 
-	for _, tp := range targetPaths {
-		if oi, exact := oldByPath[tp]; exact {
-			overwritten[oi] = true
-			continue
-		}
+	for _, tp := range nonExactTargets {
 		stT, err := dstRoot.Lstat(filepath.FromSlash(tp))
 		if err != nil || !stT.Mode().IsRegular() {
 			continue
@@ -1020,10 +1093,12 @@ func detectAliasedOverwrites(dstRoot *os.Root, oldEntries []treeEntry, targetPat
 		cands := oldByDir[strings.ToLower(path.Dir(tp))]
 		matched := false
 		for _, oi := range cands {
-			if fi := getOldInfo(oi); fi != nil && os.SameFile(stT, fi) {
-				overwritten[oi] = true
-				matched = true
-				break
+			if !overwritten[oi] {
+				if fi := getOldInfo(oi); fi != nil && os.SameFile(stT, fi) {
+					overwritten[oi] = true
+					matched = true
+					break
+				}
 			}
 		}
 		if !matched {
@@ -1045,9 +1120,44 @@ func detectAliasedOverwrites(dstRoot *os.Root, oldEntries []treeEntry, targetPat
 // on-disk spelling differs only by case or Unicode normalization (NFC/NFD) from a wanted path,
 // and returns a destAliasTracker recording all pre-existing entries now at canonical paths.
 func canonicalizeAliasesInRoot(root *os.Root, wantDirs, wantFiles map[string]bool) (*destAliasTracker, error) {
+	dirCache := make(map[string][]fs.DirEntry)
+	readDirCached := func(relDir string) ([]fs.DirEntry, error) {
+		key := relDir
+		if key == "" {
+			key = "."
+		}
+		if ents, ok := dirCache[key]; ok {
+			return ents, nil
+		}
+		ents, err := fs.ReadDir(root.FS(), key)
+		if err != nil {
+			return nil, err
+		}
+		dirCache[key] = ents
+		return ents, nil
+	}
+
+	// Fast path for empty / brand-new destination directories (1 ReadDir, 0 Walks, 0 Lstats).
+	if rootEnts, err := readDirCached("."); err == nil {
+		hasNonStaging := false
+		for _, de := range rootEnts {
+			if !isInternalStagingRel(de.Name()) {
+				hasNonStaging = true
+				break
+			}
+		}
+		if !hasNonStaging {
+			return &destAliasTracker{
+				knownExistingFiles: make(map[string]bool),
+				knownExistingDirs:  make(map[string]bool),
+			}, nil
+		}
+	}
+
 	keepDirs := buildKeepDirs(wantDirs, wantFiles)
 
-	// Step 1: Canonicalize directory spellings top-down so child paths resolve under wanted prefixes.
+	// Step 1: Canonicalize directory spellings top-down using cached parent ReadDir scans
+	// so exact canonical directories incur zero Lstat syscalls.
 	sortedKeepDirs := make([]string, 0, len(keepDirs))
 	for d := range keepDirs {
 		sortedKeepDirs = append(sortedKeepDirs, d)
@@ -1061,73 +1171,71 @@ func canonicalizeAliasesInRoot(root *os.Root, wantDirs, wantFiles map[string]boo
 		return cmp.Compare(a, b)
 	})
 
-	readDirNames := func(relDir string) ([]fs.DirEntry, error) {
-		openPath := "."
-		if relDir != "" && relDir != "." {
-			openPath = relDir
-		}
-		return fs.ReadDir(root.FS(), openPath)
-	}
-
 	for _, wd := range sortedKeepDirs {
+		par := path.Dir(wd)
+		ents, err := readDirCached(par)
+		if err != nil {
+			continue
+		}
+		wantBase := path.Base(wd)
+		hasExact := false
+		var unclaimedSubdirs []string
+		for _, de := range ents {
+			if de.Name() == wantBase && de.IsDir() {
+				hasExact = true
+				break
+			}
+			if de.IsDir() {
+				diskRel := de.Name()
+				if par != "." && par != "" {
+					diskRel = par + "/" + de.Name()
+				}
+				if !keepDirs[diskRel] {
+					unclaimedSubdirs = append(unclaimedSubdirs, diskRel)
+				}
+			}
+		}
+		if hasExact || len(unclaimedSubdirs) == 0 {
+			continue
+		}
 		stWant, err := root.Lstat(filepath.FromSlash(wd))
 		if err != nil || !stWant.IsDir() {
 			continue
 		}
-		par := path.Dir(wd)
-		wantBase := path.Base(wd)
-		ents, err := readDirNames(par)
-		if err != nil {
-			continue
-		}
-		hasExact := false
-		for _, de := range ents {
-			if de.Name() == wantBase {
-				hasExact = true
-				break
-			}
-		}
-		if hasExact {
-			continue
-		}
-		for _, de := range ents {
-			if !de.IsDir() {
-				continue
-			}
-			diskRel := de.Name()
-			if par != "." && par != "" {
-				diskRel = par + "/" + de.Name()
-			}
-			if keepDirs[diskRel] {
-				continue
-			}
+		for _, diskRel := range unclaimedSubdirs {
 			if stDisk, sErr := root.Lstat(filepath.FromSlash(diskRel)); sErr == nil && os.SameFile(stWant, stDisk) {
 				if err := renameViaTempInRoot(root, par, filepath.FromSlash(diskRel), filepath.FromSlash(wd)); err != nil {
 					return nil, err
+				}
+				delete(dirCache, par)
+				if par == "" {
+					delete(dirCache, ".")
 				}
 				break
 			}
 		}
 	}
 
-	// Step 2: Walk root after directory canonicalization, canonicalize aliased regular file spellings,
-	// and populate knownExistingFiles / knownExistingDirs.
-	diskFilesByDir := make(map[string][]string)
+	// Step 2: Walk root once after directory canonicalization, indexing only unclaimed files by parent dir
+	// so new or already-canonical wanted files incur zero Lstat syscalls.
+	unclaimedFilesByDir := make(map[string][]string)
 	knownFiles := make(map[string]bool)
 	knownDirs := make(map[string]bool)
 	err := fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if rel == "." || rel == HTTPManifestName {
+		if rel == "." || isInternalStagingRel(rel) {
 			return nil
 		}
 		if d.IsDir() {
 			knownDirs[rel] = true
 		} else if d.Type().IsRegular() {
 			knownFiles[rel] = true
-			par := path.Dir(rel)
-			diskFilesByDir[par] = append(diskFilesByDir[par], rel)
+			if !wantFiles[rel] {
+				par := path.Dir(rel)
+				unclaimedFilesByDir[par] = append(unclaimedFilesByDir[par], rel)
+			}
 		}
 		return nil
 	})
@@ -1135,26 +1243,32 @@ func canonicalizeAliasesInRoot(root *os.Root, wantDirs, wantFiles map[string]boo
 		return nil, err
 	}
 
-	for wf := range wantFiles {
-		if knownFiles[wf] {
-			continue
-		}
-		stWant, lErr := root.Lstat(filepath.FromSlash(wf))
-		if lErr != nil || !stWant.Mode().IsRegular() {
-			continue
-		}
-		par := path.Dir(wf)
-		for _, diskRel := range diskFilesByDir[par] {
-			if wantFiles[diskRel] || !knownFiles[diskRel] {
+	if len(unclaimedFilesByDir) > 0 {
+		for wf := range wantFiles {
+			if knownFiles[wf] {
 				continue
 			}
-			if stDisk, sErr := root.Lstat(filepath.FromSlash(diskRel)); sErr == nil && os.SameFile(stWant, stDisk) {
-				if err := renameViaTempInRoot(root, par, filepath.FromSlash(diskRel), filepath.FromSlash(wf)); err != nil {
-					return nil, err
+			par := path.Dir(wf)
+			cands := unclaimedFilesByDir[par]
+			if len(cands) == 0 {
+				continue
+			}
+			stWant, lErr := root.Lstat(filepath.FromSlash(wf))
+			if lErr != nil || !stWant.Mode().IsRegular() {
+				continue
+			}
+			for _, diskRel := range cands {
+				if !knownFiles[diskRel] {
+					continue
 				}
-				delete(knownFiles, diskRel)
-				knownFiles[wf] = true
-				break
+				if stDisk, sErr := root.Lstat(filepath.FromSlash(diskRel)); sErr == nil && os.SameFile(stWant, stDisk) {
+					if err := renameViaTempInRoot(root, par, filepath.FromSlash(diskRel), filepath.FromSlash(wf)); err != nil {
+						return nil, err
+					}
+					delete(knownFiles, diskRel)
+					knownFiles[wf] = true
+					break
+				}
 			}
 		}
 	}
@@ -1516,39 +1630,64 @@ func buildKeepDirs(wantDirs, wantFiles map[string]bool) map[string]bool {
 // clearTypeConflictsInRoot removes existing non-directories obstructing target directories (and
 // directories obstructing target files) before creating target directories.
 func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles map[string]bool, deleteExtraneous bool) error {
-	keepDirs := buildKeepDirs(wantDirs, wantFiles)
 	type diskItem struct {
 		rel   string
 		isDir bool
 	}
 	var items []diskItem
+	seenDiskDirs := make(map[string]bool)
+	seenDiskNonDirs := make(map[string]bool)
 	err := fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if rel == "." || rel == HTTPManifestName {
+		if rel == "." || isInternalStagingRel(rel) {
 			return nil
 		}
-		items = append(items, diskItem{rel: rel, isDir: d.IsDir()})
+		isDir := d.IsDir()
+		items = append(items, diskItem{rel: rel, isDir: isDir})
+		if isDir {
+			seenDiskDirs[rel] = true
+		} else {
+			seenDiskNonDirs[rel] = true
+		}
 		return nil
 	})
-	if err != nil {
+	if err != nil || len(items) == 0 {
 		return err
 	}
+
+	keepDirs := buildKeepDirs(wantDirs, wantFiles)
+	missingKeepDirsByPar := make(map[string][]string)
+	for kd := range keepDirs {
+		if !seenDiskDirs[kd] {
+			par := path.Dir(kd)
+			missingKeepDirsByPar[par] = append(missingKeepDirsByPar[par], kd)
+		}
+	}
+	missingWantFilesByPar := make(map[string][]string)
+	for wf := range wantFiles {
+		if !seenDiskNonDirs[wf] {
+			par := path.Dir(wf)
+			missingWantFilesByPar[par] = append(missingWantFilesByPar[par], wf)
+		}
+	}
+
 	hasDirObstruction := func(rel string) bool {
 		if keepDirs[rel] {
 			return true
+		}
+		cands := missingKeepDirsByPar[path.Dir(rel)]
+		if len(cands) == 0 {
+			return false
 		}
 		stIt, err := root.Lstat(filepath.FromSlash(rel))
 		if err != nil {
 			return false
 		}
-		par := path.Dir(rel)
-		for kd := range keepDirs {
-			if path.Dir(kd) == par {
-				if stK, kErr := root.Lstat(filepath.FromSlash(kd)); kErr == nil && os.SameFile(stIt, stK) {
-					return true
-				}
+		for _, kd := range cands {
+			if stK, kErr := root.Lstat(filepath.FromSlash(kd)); kErr == nil && os.SameFile(stIt, stK) {
+				return true
 			}
 		}
 		return false
@@ -1567,13 +1706,14 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 			}
 			idx += slash + 1
 		}
+		cands := missingWantFilesByPar[path.Dir(rel)]
+		if len(cands) == 0 {
+			return false
+		}
 		if stIt, err := root.Lstat(filepath.FromSlash(rel)); err == nil {
-			par := path.Dir(rel)
-			for wf := range wantFiles {
-				if path.Dir(wf) == par {
-					if stW, wErr := root.Lstat(filepath.FromSlash(wf)); wErr == nil && os.SameFile(stIt, stW) {
-						return true
-					}
+			for _, wf := range cands {
+				if stW, wErr := root.Lstat(filepath.FromSlash(wf)); wErr == nil && os.SameFile(stIt, stW) {
+					return true
 				}
 			}
 		}
@@ -1613,49 +1753,64 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 // sibling paths and renames any remaining alias to its canonical wanted spelling instead of deleting.
 func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map[string]bool, deleteExtraneous bool) error {
 	keepDirs := buildKeepDirs(wantDirs, wantFiles)
-	wantFilesByDir := make(map[string][]string)
-	wantDirsByDir := make(map[string][]string)
-	if deleteExtraneous {
-		for wf := range wantFiles {
-			d := path.Dir(wf)
-			wantFilesByDir[d] = append(wantFilesByDir[d], wf)
-		}
-		for wd := range keepDirs {
-			d := path.Dir(wd)
-			wantDirsByDir[d] = append(wantDirsByDir[d], wd)
-		}
-	}
-
 	type diskItem struct {
 		rel   string
 		isDir bool
 	}
 	var items []diskItem
+	seenDiskDirs := make(map[string]bool)
+	seenDiskNonDirs := make(map[string]bool)
 	err := fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if rel == "." || rel == HTTPManifestName {
+		if rel == "." || isInternalStagingRel(rel) {
 			return nil
 		}
-		items = append(items, diskItem{rel: rel, isDir: d.IsDir()})
+		isDir := d.IsDir()
+		items = append(items, diskItem{rel: rel, isDir: isDir})
+		if isDir {
+			seenDiskDirs[rel] = true
+		} else {
+			seenDiskNonDirs[rel] = true
+		}
 		return nil
 	})
-	if err != nil {
+	if err != nil || len(items) == 0 {
 		return err
 	}
 
-	resolveWantedAlias := func(it diskItem) (string, bool) {
-		stIt, err := root.Lstat(filepath.FromSlash(it.rel))
-		if err != nil {
-			return "", false
+	missingWantFilesByDir := make(map[string][]string)
+	missingWantDirsByDir := make(map[string][]string)
+	if deleteExtraneous {
+		for wf := range wantFiles {
+			if !seenDiskNonDirs[wf] {
+				d := path.Dir(wf)
+				missingWantFilesByDir[d] = append(missingWantFilesByDir[d], wf)
+			}
 		}
+		for wd := range keepDirs {
+			if !seenDiskDirs[wd] {
+				d := path.Dir(wd)
+				missingWantDirsByDir[d] = append(missingWantDirsByDir[d], wd)
+			}
+		}
+	}
+
+	resolveWantedAlias := func(it diskItem) (string, bool) {
 		par := path.Dir(it.rel)
 		var cands []string
 		if it.isDir {
-			cands = wantDirsByDir[par]
+			cands = missingWantDirsByDir[par]
 		} else {
-			cands = wantFilesByDir[par]
+			cands = missingWantFilesByDir[par]
+		}
+		if len(cands) == 0 {
+			return "", false
+		}
+		stIt, err := root.Lstat(filepath.FromSlash(it.rel))
+		if err != nil {
+			return "", false
 		}
 		for _, wp := range cands {
 			if stW, wErr := root.Lstat(filepath.FromSlash(wp)); wErr == nil && os.SameFile(stIt, stW) {

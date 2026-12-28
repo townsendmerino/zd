@@ -1010,3 +1010,84 @@ func TestAnthropicAuditRegressions(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiWindowStreamingSyncAndSelfClone(t *testing.T) {
+	srcDir, dstDir := t.TempDir(), t.TempDir()
+	rng := rand.New(rand.NewPCG(42, 99))
+
+	// Build a 9 MiB high-entropy binary blob (> 3x larger than the 3 MiB WithMaxMemory budget,
+	// forcing multi-window streaming batches on both sender and receiver) plus an identical
+	// duplicate copy in another subdirectory (testing 0-wire-byte wOpSelfClone) and small files.
+	bigBlob := make([]byte, 9<<20)
+	for i := 0; i+8 <= len(bigBlob); i += 8 {
+		binary.LittleEndian.PutUint64(bigBlob[i:], rng.Uint64())
+	}
+	for _, rel := range []string{"models/a/weights.safetensors", "worktrees/dup/weights.safetensors"} {
+		full := filepath.Join(srcDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, bigBlob, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 24 {
+		full := filepath.Join(srcDir, "pkg", fmt.Sprintf("file_%02d.go", i))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, bytes.Repeat([]byte(fmt.Sprintf("package pkg // %d\n", i)), 120), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Cold sync (18+ MiB output under 3 MiB WithMaxMemory budget): second 9 MiB file must self-clone for 0 wire bytes!
+	st1, err := SyncWire(srcDir, dstDir, WithMaxMemory(3<<20), WithWorkers(4), WithDelete(true))
+	if err != nil {
+		t.Fatalf("cold multi-window streaming SyncWire failed: %v", err)
+	}
+	if st1.FilesCloned != 1 {
+		t.Fatalf("expected 1 intra-transfer wOpSelfClone duplicate, got %+v", st1)
+	}
+	if st1.TotalWireBytes >= 10<<20 {
+		t.Fatalf("expected <10 MiB wire bytes via wOpSelfClone dedup of 2x9 MiB blobs, got %d B", st1.TotalWireBytes)
+	}
+	for _, rel := range []string{"models/a/weights.safetensors", "worktrees/dup/weights.safetensors"} {
+		got, rErr := os.ReadFile(filepath.Join(dstDir, filepath.FromSlash(rel)))
+		if rErr != nil || !bytes.Equal(got, bigBlob) {
+			t.Fatalf("cold sync mismatch on %s: err=%v", rel, rErr)
+		}
+	}
+
+	// 2. Incremental in-place update of the 9 MiB file (mutating 32 bytes in the middle) under 3 MiB WithMaxMemory:
+	// exercises zero-copy .zd.donor.* staging + streaming FastCDC delta reuse!
+	mutBlob := bytes.Clone(bigBlob)
+	copy(mutBlob[4<<20:], []byte("INCREMENTAL_WEIGHT_TENSOR_PATCH!"))
+	if err := os.WriteFile(filepath.Join(srcDir, "models/a/weights.safetensors"), mutBlob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := SyncWire(srcDir, dstDir, WithMaxMemory(3<<20), WithWorkers(4), WithDelete(true))
+	if err != nil {
+		t.Fatalf("incremental multi-window streaming SyncWire failed: %v", err)
+	}
+	if st2.FilesPatched != 1 || st2.FilesUnchanged < 24 {
+		t.Fatalf("expected FilesPatched=1 and >=24 unchanged on incremental sync, got %+v", st2)
+	}
+	if st2.TotalWireBytes > 128<<10 {
+		t.Fatalf("expected <128 KiB delta wire bytes on 32-byte edit of 9 MiB file, got %d B", st2.TotalWireBytes)
+	}
+	gotMut, err := os.ReadFile(filepath.Join(dstDir, "models/a/weights.safetensors"))
+	if err != nil || !bytes.Equal(gotMut, mutBlob) {
+		t.Fatalf("incremental sync content mismatch: err=%v", err)
+	}
+	ents, err := os.ReadDir(dstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, de := range ents {
+		if strings.HasPrefix(de.Name(), ".zd.") {
+			t.Fatalf("leftover temporary staging file in dstDir: %s", de.Name())
+		}
+	}
+}

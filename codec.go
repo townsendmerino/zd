@@ -393,10 +393,10 @@ func (c *config) effectiveMaxOutput() uint64 {
 	if c.maxOutput > 0 {
 		return uint64(c.maxOutput)
 	}
-	if uint64(c.maxMemory) > math.MaxUint64/16 {
+	if uint64(c.maxMemory) > math.MaxUint64/128 {
 		return math.MaxUint64
 	}
-	return uint64(c.maxMemory) * 16
+	return uint64(c.maxMemory) * 128
 }
 
 func (c *config) ctxErr() error {
