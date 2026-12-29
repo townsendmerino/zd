@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"io/fs"
 	"math"
 	"os"
@@ -195,10 +196,15 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 				}
 				oi := candOIs[pos]
 				var dgs [][16]byte
-				if err := streamFastCDCFile(oldRoot, oldEntries[oi].Path, oldEntries[oi].Size, 11, func(_, _ int, dg [16]byte) {
+				gotCRC, err := streamFastCDCFileCRC(oldRoot, oldEntries[oi].Path, oldEntries[oi].Size, 11, func(_, _ int, dg [16]byte) {
 					dgs = append(dgs, dg)
-				}); err != nil {
+				})
+				if err != nil {
 					cdcFE.Set(err)
+					return
+				}
+				if gotCRC != oldEntries[oi].CRC32 {
+					cdcFE.Set(fmt.Errorf("zd: concurrent file modification on %q", oldEntries[oi].Path))
 					return
 				}
 				oldCDC11[pos] = dgs
@@ -317,6 +323,11 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 			setDiffErr(err)
 			return
 		}
+		if crc32c(neData) != ne.CRC32 {
+			relNew()
+			setDiffErr(fmt.Errorf("zd: concurrent file modification on %q", ne.Path))
+			return
+		}
 
 		baseIdx := -1
 		if oi, ok := byPath[ne.Path]; ok && oldEntries[oi].Size > 0 {
@@ -352,6 +363,12 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 				relOld()
 				relNew()
 				setDiffErr(rErr)
+				return
+			}
+			if crc32c(oeData) != oe.CRC32 {
+				relOld()
+				relNew()
+				setDiffErr(fmt.Errorf("zd: concurrent file modification on %q", oe.Path))
 				return
 			}
 

@@ -64,12 +64,53 @@ type syncPieceSpec struct {
 	litLen   int
 }
 
+func bindStreamContextDeadlines(ctx context.Context, r io.Reader, w io.Writer) func() {
+	if ctx == nil {
+		return func() {}
+	}
+	type readDeadliner interface{ SetReadDeadline(time.Time) error }
+	type writeDeadliner interface{ SetWriteDeadline(time.Time) error }
+	rd, okR := r.(readDeadliner)
+	wd, okW := w.(writeDeadliner)
+	if !okR && !okW {
+		return func() {}
+	}
+	stop := context.AfterFunc(ctx, func() {
+		now := time.Now()
+		if okR {
+			_ = rd.SetReadDeadline(now)
+		}
+		if okW {
+			_ = wd.SetWriteDeadline(now)
+		}
+	})
+	return func() {
+		if !stop() {
+			if okR {
+				_ = rd.SetReadDeadline(time.Time{})
+			}
+			if okW {
+				_ = wd.SetWriteDeadline(time.Time{})
+			}
+		}
+	}
+}
+
+func ctxOrIOErr(ctx context.Context, err error) error {
+	if err != nil && ctx != nil {
+		if cErr := ctx.Err(); cErr != nil {
+			return cErr
+		}
+	}
+	return err
+}
+
 func writeFrame(ctx context.Context, w io.Writer, raw []byte, level int, allowBWT, allowFilt bool, workers int) error {
 	comp, err := compressStreamCtx(ctx, raw, level, allowBWT, allowFilt, workers)
 	if err != nil {
 		return err
 	}
-	return writePrecompressedFrame(w, len(raw), comp)
+	return ctxOrIOErr(ctx, writePrecompressedFrame(w, len(raw), comp))
 }
 
 func writePrecompressedFrame(w io.Writer, rawLen int, comp []byte) error {
@@ -89,7 +130,7 @@ func writePrecompressedFrame(w io.Writer, rawLen int, comp []byte) error {
 func readFrame(ctx context.Context, r io.Reader, maxMem int64, workers int) ([]byte, error) {
 	var hdr [8]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return nil, err
+		return nil, ctxOrIOErr(ctx, err)
 	}
 	rawLenU := uint64(binary.LittleEndian.Uint32(hdr[0:4]))
 	compLenU := uint64(binary.LittleEndian.Uint32(hdr[4:8]))
@@ -104,7 +145,7 @@ func readFrame(ctx context.Context, r io.Reader, maxMem int64, workers int) ([]b
 	if compLen <= 4<<20 {
 		comp = make([]byte, compLen)
 		if _, err := io.ReadFull(r, comp); err != nil {
-			return nil, err
+			return nil, ctxOrIOErr(ctx, err)
 		}
 	} else {
 		var buf bytes.Buffer
@@ -112,7 +153,7 @@ func readFrame(ctx context.Context, r io.Reader, maxMem int64, workers int) ([]b
 		n, err := io.CopyN(&buf, r, int64(compLen))
 		if err != nil || n != int64(compLen) {
 			if err != nil {
-				return nil, err
+				return nil, ctxOrIOErr(ctx, err)
 			}
 			return nil, io.ErrUnexpectedEOF
 		}
@@ -140,6 +181,8 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 	if err := cfg.ctxErr(); err != nil {
 		return err
 	}
+	unbindDeadlines := bindStreamContextDeadlines(cfg.ctx, r, w)
+	defer unbindDeadlines()
 	rxCount := &countingReader{r: r}
 	txCount := &countingWriter{w: w}
 	r = rxCount
@@ -1740,6 +1783,8 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 	if err := cfg.ctxErr(); err != nil {
 		return err
 	}
+	unbindDeadlines := bindStreamContextDeadlines(cfg.ctx, r, w)
+	defer unbindDeadlines()
 	rxCount := &countingReader{r: r}
 	txCount := &countingWriter{w: w}
 	r = rxCount

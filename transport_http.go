@@ -117,6 +117,9 @@ func defaultSafeHTTPClient() *http.Client {
 	return &http.Client{
 		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return errors.New("zd http: unsupported redirect scheme")
+			}
 			if len(via) >= 10 {
 				return errors.New("zd http: too many redirects")
 			}
@@ -527,10 +530,15 @@ func BuildHTTPDirIndex(pubDir string, opts ...Option) ([]byte, error) {
 				b := targetCDCBitsForSize(e.Size)
 				avg := 1 << b
 				spans := make([]cdcSpan, 0, int(e.Size)/avg+4)
-				if err := streamFastCDCFile(pubRoot, e.Path, e.Size, b, func(off, length int, dg [16]byte) {
+				gotCRC, err := streamFastCDCFileCRC(pubRoot, e.Path, e.Size, b, func(off, length int, dg [16]byte) {
 					spans = append(spans, cdcSpan{off: off, len: length, digest: dg})
-				}); err != nil {
+				})
+				if err != nil {
 					idxFE.Set(err)
+					return
+				}
+				if gotCRC != e.CRC32 {
+					idxFE.Set(fmt.Errorf("zd: concurrent file modification on %q", e.Path))
 					return
 				}
 				chunks[idx] = perFileChunks{

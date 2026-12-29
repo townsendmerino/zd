@@ -845,7 +845,12 @@ func splitFastCDCStream(data []byte, targetBits uint, eof bool) ([]cdcSpan, int)
 // streamFastCDCFile chunks relPath inside root with bit-identical cut points to splitFastCDC
 // using a pooled sliding buffer without loading the entire file into memory.
 func streamFastCDCFile(root *os.Root, relPath string, expectedSize uint64, targetBits uint, fn func(off, length int, dg [16]byte)) error {
-	return streamFastCDCFile64(root, relPath, expectedSize, targetBits, func(off int64, length int, dg [16]byte) {
+	_, err := streamFastCDCFileCRC(root, relPath, expectedSize, targetBits, fn)
+	return err
+}
+
+func streamFastCDCFileCRC(root *os.Root, relPath string, expectedSize uint64, targetBits uint, fn func(off, length int, dg [16]byte)) (uint32, error) {
+	return streamFastCDCFile64CRC(root, relPath, expectedSize, targetBits, func(off int64, length int, dg [16]byte) {
 		fn(int(off), length, dg)
 	})
 }
@@ -853,21 +858,26 @@ func streamFastCDCFile(root *os.Root, relPath string, expectedSize uint64, targe
 // streamFastCDCFile64 chunks relPath inside root using 64-bit file offsets so multi-GiB files
 // stream safely across both 64-bit and 32-bit platforms.
 func streamFastCDCFile64(root *os.Root, relPath string, expectedSize uint64, targetBits uint, fn func(off int64, length int, dg [16]byte)) error {
+	_, err := streamFastCDCFile64CRC(root, relPath, expectedSize, targetBits, fn)
+	return err
+}
+
+func streamFastCDCFile64CRC(root *os.Root, relPath string, expectedSize uint64, targetBits uint, fn func(off int64, length int, dg [16]byte)) (uint32, error) {
 	if expectedSize == 0 {
-		return nil
+		return 0, nil
 	}
 	f, err := root.Open(filepath.FromSlash(relPath))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer f.Close()
 
 	st, err := f.Stat()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if !st.Mode().IsRegular() || st.Size() != int64(expectedSize) {
-		return ErrBaseMismatch
+		return 0, ErrBaseMismatch
 	}
 
 	avg := 1 << targetBits
@@ -882,14 +892,15 @@ func streamFastCDCFile64(root *os.Root, relPath string, expectedSize uint64, tar
 		data := pooled[:int(expectedSize)]
 		if _, err := io.ReadFull(f, data); err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return ErrBaseMismatch
+				return 0, ErrBaseMismatch
 			}
-			return err
+			return 0, err
 		}
+		crc := crc32c(data)
 		n := len(data)
 		if n <= minC {
 			fn(0, n, digest128(data))
-			return nil
+			return crc, nil
 		}
 		pos := 0
 		for pos < n {
@@ -903,7 +914,7 @@ func streamFastCDCFile64(root *os.Root, relPath string, expectedSize uint64, tar
 			fn(int64(pos), cut-pos, digest128(data[pos:cut]))
 			pos = cut
 		}
-		return nil
+		return crc, nil
 	}
 
 	var buf []byte
@@ -918,16 +929,18 @@ func streamFastCDCFile64(root *os.Root, relPath string, expectedSize uint64, tar
 	valid := 0
 	var baseOff int64
 	var totalRead uint64
+	var runningCRC uint32
 	eof := false
 
 	for {
 		for valid < len(buf) && !eof {
 			n, rErr := f.Read(buf[valid:])
 			if n > 0 {
+				runningCRC = updateCRC32C(runningCRC, buf[valid:valid+n])
 				valid += n
 				totalRead += uint64(n)
 				if totalRead > expectedSize {
-					return ErrBaseMismatch
+					return 0, ErrBaseMismatch
 				}
 			}
 			if rErr == io.EOF {
@@ -935,14 +948,14 @@ func streamFastCDCFile64(root *os.Root, relPath string, expectedSize uint64, tar
 				break
 			}
 			if rErr != nil {
-				return rErr
+				return 0, rErr
 			}
 			if valid >= maxC {
 				break
 			}
 		}
 		if eof && totalRead != expectedSize {
-			return ErrBaseMismatch
+			return 0, ErrBaseMismatch
 		}
 		if valid == 0 {
 			break
@@ -976,7 +989,7 @@ func streamFastCDCFile64(root *os.Root, relPath string, expectedSize uint64, tar
 			valid -= pos
 		}
 	}
-	return nil
+	return runningCRC, nil
 }
 
 func targetCDCBitsForSize(sz uint64) uint {
