@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -62,15 +63,24 @@ func (cr *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func isLoopbackOrPrivateHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
+type blockPrivateDialCtxKey struct{}
+
+func isBlockedRedirectIP(ip net.IP) bool {
+	if ip == nil {
 		return true
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+func isLoopbackOrPrivateHost(host string) bool {
+	h := strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if strings.EqualFold(h, "localhost") || strings.HasSuffix(strings.ToLower(h), ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return isBlockedRedirectIP(ip)
+	}
+	return false
 }
 
 func redactURL(rawURL string) string {
@@ -103,8 +113,29 @@ func redactHTTPErr(err error) error {
 }
 
 func defaultSafeHTTPClient() *http.Client {
+	baseDialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if block, _ := ctx.Value(blockPrivateDialCtxKey{}).(bool); block {
+				guarded := *baseDialer
+				guarded.Control = func(_, resolvedAddr string, _ syscall.RawConn) error {
+					host, _, err := net.SplitHostPort(resolvedAddr)
+					if err != nil {
+						return err
+					}
+					if isBlockedRedirectIP(net.ParseIP(host)) {
+						return errors.New("zd http: refused cross-origin redirect to private/loopback address")
+					}
+					return nil
+				}
+				return guarded.DialContext(ctx, network, addr)
+			}
+			return baseDialer.DialContext(ctx, network, addr)
+		},
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   16,
@@ -131,8 +162,11 @@ func defaultSafeHTTPClient() *http.Client {
 				if !strings.EqualFold(req.URL.Host, orig.Host) || req.URL.Scheme != orig.Scheme {
 					req.Header.Del("Referer")
 					req.Header.Del("Authorization")
-					if !isLoopbackOrPrivateHost(orig.Hostname()) && isLoopbackOrPrivateHost(req.URL.Hostname()) {
-						return errors.New("zd http: refused cross-origin redirect to private/loopback address")
+					if !isLoopbackOrPrivateHost(orig.Hostname()) {
+						if isLoopbackOrPrivateHost(req.URL.Hostname()) {
+							return errors.New("zd http: refused cross-origin redirect to private/loopback address")
+						}
+						*req = *req.WithContext(context.WithValue(req.Context(), blockPrivateDialCtxKey{}, true))
 					}
 				}
 			}
@@ -265,7 +299,7 @@ func SyncHTTPFile(remoteFileURL, localPath string, opts ...Option) (HTTPStats, e
 	if !ok || rp+37 > len(rawIdx) {
 		return stats, ErrCorrupt
 	}
-	if fSizeU > uint64(cfg.maxMemory) {
+	if fSizeU > uint64(cfg.maxMemory) || fSizeU > cfg.effectiveMaxOutput() {
 		return stats, ErrLimitExceeded
 	}
 	fSize := int(fSizeU)
@@ -769,7 +803,7 @@ func SyncHTTPDir(baseURL, localDstDir string, opts ...Option) (HTTPStats, error)
 		if !okS || rp5+20 > len(raw) {
 			return stats, ErrCorrupt
 		}
-		if szU > uint64(cfg.maxMemory) || totExpected > maxExpected-szU {
+		if szU > uint64(cfg.maxMemory) || szU > maxExpected || totExpected > maxExpected-szU {
 			return stats, ErrLimitExceeded
 		}
 		re.size = int(szU)
@@ -1049,7 +1083,7 @@ func SyncHTTPDir(baseURL, localDstDir string, opts ...Option) (HTTPStats, error)
 		}
 		fk := fileDigestKey{size: uint64(re.size), crc: re.crc, digest: re.digest}
 		if li, okD := byDigest[fk]; okD {
-			if typeConflicts[li] || (overwrittenLocal[li] && localEntries[li].Path != re.path) {
+			if typeConflicts[li] || (overwrittenLocal[li] && (localEntries[li].Path != re.path || len(workIdxs) > 1)) {
 				preloadDonors[li] = true
 			}
 			continue
@@ -1058,7 +1092,7 @@ func SyncHTTPDir(baseURL, localDstDir string, opts ...Option) (HTTPStats, error)
 			ck := chunkKey{len: rc.len, digest: rc.digest}
 			if cref, hit := localChunks[ck]; hit {
 				li := cref.fileIdx
-				if typeConflicts[li] || (overwrittenLocal[li] && localEntries[li].Path != re.path) {
+				if typeConflicts[li] || (overwrittenLocal[li] && (localEntries[li].Path != re.path || len(workIdxs) > 1)) {
 					preloadDonors[li] = true
 				}
 			}
@@ -1484,7 +1518,7 @@ func fetchRangesGeneric(ctx context.Context, client *http.Client, fileURL string
 			if !claimedFull.CompareAndSwap(false, true) {
 				return
 			}
-			if int64(len(dst)) > maxMem {
+			if int64(len(dst)) > maxMem-int64(len(dst)) {
 				fe.Set(ErrLimitExceeded)
 				cancelRanges()
 				return

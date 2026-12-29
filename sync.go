@@ -191,10 +191,6 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return err
 	}
-	if cleanRoot, cErr := os.OpenRoot(dstDir); cErr == nil {
-		removeStaleStagedDonors(cleanRoot)
-		_ = cleanRoot.Close()
-	}
 
 	oldEntries, err := scanTree(dstDir, false, cfg)
 	if err != nil {
@@ -602,6 +598,17 @@ func runReceiverV2(
 
 	overwrittenOld := detectAliasedOverwrites(dstRoot, oldEntries, writeTargetPaths)
 	typeConflicts := detectTypeConflictOldEntries(dstRoot, oldEntries, wantDirs, wantFiles)
+	// Unchanged files are never overwritten or unlinked at their own path; clearing an aliased
+	// symlink or atomically renaming over a hardlink/case sibling never mutates their target inode,
+	// so they must never be moved aside into temporary .zd.donor.* staging.
+	for i := range tasks {
+		if tasks[i].op == wOpUnchanged {
+			if oi, okP := oldByPath[tasks[i].path]; okP {
+				overwrittenOld[oi] = false
+				typeConflicts[oi] = false
+			}
+		}
+	}
 
 	var committedMu sync.Mutex
 	committedTargets := make(map[string]bool, len(writeTargetPaths))
@@ -1281,9 +1288,8 @@ func runReceiverV2(
 		if err := pruneDestinationRoot(dstRoot, wantDirs, wantFiles, true); err != nil {
 			return err
 		}
-	} else {
-		removeStaleStagedDonors(dstRoot)
 	}
+	removeStaleStagedDonors(dstRoot)
 
 	for i := len(dirTasks) - 1; i >= 0; i-- {
 		nativeDir := filepath.FromSlash(dirTasks[i].path)
@@ -1559,6 +1565,17 @@ func runReceiverLegacyV1(
 	}
 	overwrittenOld := detectAliasedOverwrites(dstRoot, oldEntries, writeTargetPaths)
 	typeConflicts := detectTypeConflictOldEntries(dstRoot, oldEntries, wantDirs, wantFiles)
+	// Unchanged files are never overwritten or unlinked at their own path; clearing an aliased
+	// symlink or atomically renaming over a hardlink/case sibling never mutates their target inode,
+	// so they must never be moved aside into temporary .zd.donor.* staging.
+	for i := range tasks {
+		if tasks[i].op == wOpUnchanged {
+			if oi, okP := oldByPath[tasks[i].path]; okP {
+				overwrittenOld[oi] = false
+				typeConflicts[oi] = false
+			}
+		}
+	}
 
 	preloadOld := make(map[int]bool)
 	for _, tIdx := range fileTaskIdxs {

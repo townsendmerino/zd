@@ -1000,7 +1000,7 @@ func alignMultiWindowForTree(ctx context.Context, oldFilt []byte, idx *oldIndex,
 	if level == LevelFast {
 		winSize = winSizeFast
 	}
-	if len(newFilt) <= winSize || workers <= 1 {
+	if len(newFilt) <= winSize {
 		return alignWindow(ctx, oldFilt, idx, newFilt, 0, level)
 	}
 	nWins := (len(newFilt) + winSize - 1) / winSize
@@ -1019,7 +1019,7 @@ func alignMultiWindowForTree(ctx context.Context, oldFilt []byte, idx *oldIndex,
 	parts := make([]partOut, nWins)
 	var fe firstErr
 	var nextW atomic.Uint32
-	nW := min(workers, nWins)
+	nW := min(max(1, workers), nWins)
 	var wg sync.WaitGroup
 	wg.Add(nW)
 	for range nW {

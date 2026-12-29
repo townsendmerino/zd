@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -24,7 +25,8 @@ import (
 )
 
 const (
-	dirPatchMagic = "ZDD1\x00\x01"
+	dirPatchMagicV1 = "ZDD1\x00\x01"
+	dirPatchMagic   = "ZDD1\x00\x02"
 
 	dEntryDir     uint8 = 0
 	dEntryEmpty   uint8 = 1
@@ -415,7 +417,7 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 				return
 			}
 
-			if len(wr.ctrl)+len(wr.resMeta)+len(wr.resVals)+len(wr.extra) < len(neData)*95/100 {
+			if int64(len(wr.ctrl))+int64(len(wr.resMeta))+int64(len(wr.resVals))+int64(len(wr.extra)) < int64(len(neData))*95/100 {
 				relNew()
 				var df uint8
 				if len(oSpans) > 0 {
@@ -630,7 +632,7 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 		return nil, err
 	}
 
-	out := make([]byte, 0, 64+len(compStreams[0])+len(compStreams[1])+len(compStreams[2])+len(compStreams[3])+len(compStreams[4])+len(compStreams[5]))
+	out := make([]byte, 0, 96+len(compStreams[0])+len(compStreams[1])+len(compStreams[2])+len(compStreams[3])+len(compStreams[4])+len(compStreams[5]))
 	out = append(out, dirPatchMagic...)
 	for k := range 6 {
 		out = putUvar(out, uint64(rawLens[k]))
@@ -639,7 +641,65 @@ func DiffDir(oldDir, newDir string, opts ...Option) ([]byte, error) {
 	for k := range 6 {
 		out = append(out, compStreams[k]...)
 	}
+	bundleSum := sha256.Sum256(out)
+	out = append(out, bundleSum[:]...)
 	return out, nil
+}
+
+func resolveCanonicalDirPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	cur := abs
+	var tail []string
+	for {
+		if resolved, rErr := filepath.EvalSymlinks(cur); rErr == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func checkPatchDirContainment(oldDir, outDir string) (inPlace bool, err error) {
+	if stOld, err1 := os.Stat(oldDir); err1 == nil {
+		if stOut, err2 := os.Stat(outDir); err2 == nil && os.SameFile(stOld, stOut) {
+			return true, nil
+		}
+	}
+	cOld, err1 := resolveCanonicalDirPath(oldDir)
+	cOut, err2 := resolveCanonicalDirPath(outDir)
+	if err1 != nil || err2 != nil {
+		return false, nil
+	}
+	if runtime.GOOS == "windows" {
+		cOld = strings.ToLower(cOld)
+		cOut = strings.ToLower(cOut)
+	}
+	if cOld == cOut {
+		return true, nil
+	}
+	sep := string(filepath.Separator)
+	oldWithSep := cOld
+	if !strings.HasSuffix(oldWithSep, sep) {
+		oldWithSep += sep
+	}
+	outWithSep := cOut
+	if !strings.HasSuffix(outWithSep, sep) {
+		outWithSep += sep
+	}
+	if strings.HasPrefix(cOut, oldWithSep) || strings.HasPrefix(cOld, outWithSep) {
+		return false, fmt.Errorf("zd: oldDir %q and outDir %q must not contain each other", oldDir, outDir)
+	}
+	return false, nil
 }
 
 // PatchDir reconstructs a target directory tree in outDir from oldDir and a ZDD1 bundle,
@@ -651,8 +711,27 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 	if err := cfg.ctxErr(); err != nil {
 		return err
 	}
-	if len(patch) < len(dirPatchMagic)+12 || string(patch[:len(dirPatchMagic)]) != dirPatchMagic {
+	if len(patch) < len(dirPatchMagic)+12 {
 		return ErrCorrupt
+	}
+	hasV2Sum := false
+	var wantSum [32]byte
+	switch string(patch[:len(dirPatchMagic)]) {
+	case dirPatchMagic:
+		if len(patch) < len(dirPatchMagic)+12+32 {
+			return ErrCorrupt
+		}
+		copy(wantSum[:], patch[len(patch)-32:])
+		patch = patch[:len(patch)-32]
+		hasV2Sum = true
+	case dirPatchMagicV1:
+		// Backward-compatible support for ZDD1\x00\x01 bundles written by zd v0.1.0..v0.1.3.
+	default:
+		return ErrCorrupt
+	}
+	inPlace, err := checkPatchDirContainment(oldDir, outDir)
+	if err != nil {
+		return err
 	}
 	pos := len(dirPatchMagic)
 	var rawLens, compLens [6]int
@@ -686,6 +765,9 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 	}
 	if pos != len(patch) {
 		return ErrCorrupt
+	}
+	if hasV2Sum && sha256.Sum256(patch) != wantSum {
+		return ErrChecksum
 	}
 
 	decSpecs := make([]compStreamSpec, 6)
@@ -757,12 +839,6 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 	cCur, mCur, vCur, tCur, bCur := 0, 0, 0, 0, 0
 	prevSameIdx := 0
 
-	inPlace := false
-	if stOld, err1 := os.Stat(oldDir); err1 == nil {
-		if stOut, err2 := os.Stat(outDir); err2 == nil && os.SameFile(stOld, stOut) {
-			inPlace = true
-		}
-	}
 	pathValidator := newPathOrderValidator(int(nNewU), cfg.maxMemory)
 
 	oldRefCount := make(map[int]int)
@@ -1183,7 +1259,12 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 		return err
 	}
 
-	if err := pruneDestinationRoot(outRoot, wantDirs, wantFiles, cfg.deleteDst); err != nil {
+	if !cfg.deleteDst {
+		if err := preflightOccupiedDirsInRoot(outRoot, wantFiles); err != nil {
+			return err
+		}
+	}
+	if err := clearTypeConflictsInRoot(outRoot, wantDirs, wantFiles, cfg.deleteDst); err != nil {
 		return err
 	}
 	aliasTracker, err := canonicalizeAliasesInRoot(outRoot, wantDirs, wantFiles)
@@ -1450,6 +1531,12 @@ func PatchDir(oldDir, outDir string, patch []byte, opts ...Option) error {
 		}
 		wg.Wait()
 		if err := writeFE.Err(); err != nil {
+			return err
+		}
+	}
+
+	if cfg.deleteDst {
+		if err := pruneDestinationRoot(outRoot, wantDirs, wantFiles, true); err != nil {
 			return err
 		}
 	}

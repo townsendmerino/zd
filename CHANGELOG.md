@@ -4,6 +4,21 @@ All notable changes to `zd` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.1.4] - 2026-12-28
+
+Anthropic Claude Sonnet audit remediation release hardening large-donor alias safety, whole-bundle `ZDD1\x00\x02` `SHA-256` integrity, `PatchDir` containment/pruning safety, zero-alloc executable header parsing, and HTTP `WithMaxOutput`/SSRF guards (**100% backward-compatible decoder** for all `v0.1.0`–`v0.1.3` `ZDP1`, `ZDD1\x00\x01`, `ZDS1`/`ZDS2`, `.zdi`, and `.zdmanifest` artifacts).
+
+### Fixed & Hardened
+- **Unchanged Large-Donor Alias Preservation (`sync.go`, `cdc.go`, `transport_http.go`):**
+  - Prevented `RunReceiver` (`ZDS2`) from moving `wOpUnchanged` files `> 2 MiB` into temporary `.zd.donor.*` staging when reached via an aliased destination symlink or hardlink/case sibling, removed premature non-type-conflict deletion of hardlinked/case-aliased files in `clearTypeConflictsInRoot`, deferred stale `.zd.donor.<idx>.<16hex>.tmp` cleanup until sync completion, and narrowed `.zd.donor.*` matching to the exact generated temp-file pattern.
+- **Whole-Bundle `ZDD1\x00\x02` `SHA-256` Trailer & `PatchDir` Containment/Prune Safety (`tree.go`, `docs/FORMAT.md`):**
+  - Added a trailing 32-byte whole-bundle `SHA-256` digest (`ZDD1\x00\x02`, rejecting 100% of single-bit header and metadata flips with `ErrChecksum` before disk access while retaining `ZDD1\x00\x01` read support in `PatchDir`).
+  - Rejected overlapping ancestor/descendant `oldDir`/`outDir` paths in `PatchDir` (`oldDir != outDir`) so `--delete` can never wipe `oldDir`, and deferred `PatchDir` `--delete` pruning until after all target files are reconstructed and `CRC-32C`-verified.
+- **Zero-Allocation ELF/PE/Mach-O Section-Header Parsing (`internal/exe/exe.go`):**
+  - Replaced stdlib `debug/elf`, `debug/pe`, and `debug/macho` calls with direct bounds-checked raw header parsing, eliminating multi-`GiB` memory-limit bypasses from crafted ELF compressed `.shstrtab` and shared PE relocation tables.
+- **HTTP `WithMaxOutput` Underflow, Dial-Time SSRF Guard, & Determinism (`transport_http.go`, `cdc.go`, `bdiff.go`, `cmd/zd`):**
+  - Fixed `uint64` underflow on `maxExpected - szU` in `SyncHTTPDir` (and enforced `WithMaxOutput` in `SyncHTTPFile`), added dial-time `net.Dialer.Control` resolved-IP blocking + trailing-dot `localhost.` matching on cross-origin HTTP redirects, guarded `200 OK` Range fallback double-buffer memory against `WithMaxMemory`, bucketed non-ASCII `NFC`/`NFD` parent directories identically in `foldCaseKey`, made `DiffDir` multi-window splitting worker-count-invariant, and refused non-regular CLI output paths in `cmd/zd`.
+
 ## [v0.1.3] - 2026-12-28
 
 Data-safety, symlink-preserving `--delete`, 128-bit entropy/optimal-pricing precision, concurrent hot-directory CRC verification, and transport hardening release (**100% backward-compatible decoder** for all `v0.1.0`–`v0.1.2` `ZDP1`, `ZDD1`, `ZDS1`/`ZDS2`, `.zdi`, and `.zdmanifest` artifacts).

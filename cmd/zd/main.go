@@ -81,6 +81,9 @@ func readFileFast(path string, maxMem int64) ([]byte, func(), error) {
 }
 
 func writeFileAtomic(dstPath string, data []byte, perm os.FileMode, preservePerm bool) error {
+	if st, err := os.Lstat(dstPath); err == nil && !st.Mode().IsRegular() {
+		return fmt.Errorf("refusing to overwrite non-regular destination %q", dstPath)
+	}
 	dir := filepath.Dir(dstPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err

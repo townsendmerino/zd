@@ -61,11 +61,11 @@ After all windows reconstruct in parallel, `[if pFlagNewExe]` applies `exe.Filte
 
 ## 2. Solid Directory Delta Bundle (`ZDD1`)
 
-Magic: `"ZDD1\x00\x01"` (6 bytes).
+Magic: `"ZDD1\x00\x02"` (6 bytes; `"ZDD1\x00\x01"` without trailing `BundleSHA256` remains accepted by `PatchDir` for backward compatibility).
 
 ```text
 +-------------------------------------------------------------------+
-| Magic: "ZDD1\x00\x01" (6 B)                                       |
+| Magic: "ZDD1\x00\x02" (6 B)                                       |
 | 6x {RawLen uvarint, CompLen uvarint} stream descriptors:          |
 |   0: meta      (base-tree digest + sorted target entry table)     |
 |   1: ctrl      (concatenated per-delta-file control 4-tuples)     |
@@ -75,6 +75,7 @@ Magic: `"ZDD1\x00\x01"` (6 bytes).
 |   5: binEx     (solid binary/EXE literals + new binary files)     |
 | Compressed stream payloads [meta, ctrl, resMeta, resVals,         |
 |                             textEx, binEx]                        |
+| BundleSHA256[32] (SHA-256 over all preceding bytes in the bundle) |
 +-------------------------------------------------------------------+
 ```
 

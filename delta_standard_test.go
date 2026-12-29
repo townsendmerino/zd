@@ -221,38 +221,14 @@ func TestExhaustiveTruncationAndByteFlipSweep(t *testing.T) {
 			t.Fatalf("ZDD1[:%d/%d] unexpectedly succeeded on truncated bundle", cut, len(zdd))
 		}
 	}
-	wantD2, err := scanTree(d2, true, defaultConfig())
-	if err != nil {
-		t.Fatal(err)
-	}
 	mutZDD := bytes.Clone(zdd)
-	zddRejected := 0
 	for pos := 0; pos < len(mutZDD); pos += max(1, len(mutZDD)/256) {
 		mutZDD[pos] ^= 0xA5
 		_ = os.RemoveAll(scratchOut)
-		pErr := PatchDir(d1, scratchOut, mutZDD)
-		if pErr != nil {
-			zddRejected++
-		} else {
-			if pos < 6 {
-				t.Fatalf("ZDD1 magic byte flip at %d/%d unexpectedly succeeded", pos, len(mutZDD))
-			}
-			// Any unrejected flip inside an uncompressed stored meta stream (e.g. ModTimeUnix or
-			// valid-UTF8 ASCII path byte) must still reconstruct 100% CRC-verified file payloads!
-			gotD2, sErr := scanTree(scratchOut, true, defaultConfig())
-			if sErr != nil || len(gotD2) != len(wantD2) {
-				t.Fatalf("ZDD1 byte flip at %d/%d corrupted entry count: err=%v got=%d", pos, len(mutZDD), sErr, len(gotD2))
-			}
-			for k := range wantD2 {
-				if gotD2[k].Size != wantD2[k].Size || gotD2[k].CRC32 != wantD2[k].CRC32 || !bytes.Equal(gotD2[k].Data, wantD2[k].Data) {
-					t.Fatalf("ZDD1 byte flip at %d/%d silently corrupted file payload %d!", pos, len(mutZDD), k)
-				}
-			}
+		if pErr := PatchDir(d1, scratchOut, mutZDD); pErr == nil {
+			t.Fatalf("ZDD1 byte flip at %d/%d unexpectedly succeeded!", pos, len(mutZDD))
 		}
 		mutZDD[pos] ^= 0xA5
-	}
-	if zddRejected < (256 * 3 / 4) {
-		t.Fatalf("ZDD1 rejected too few corrupted bundles: %d", zddRejected)
 	}
 
 	// 3. ZDHI HTTP index parser truncation + byte-flip sweep via single reused httptest server.
@@ -878,7 +854,7 @@ func FuzzDirPatchAndHTTPIndexMalformed(f *testing.F) {
 		fuzzIdx.Store(data)
 		_, _ = SyncHTTPFile(srv.URL+"/f.bin", filepath.Join(t.TempDir(), "f.bin"), WithHTTPClient(srv.Client()), WithMaxMemory(2<<20))
 		_, _ = SyncHTTPDir(srv.URL, filepath.Join(t.TempDir(), "d"), WithHTTPClient(srv.Client()), WithMaxMemory(2<<20), WithMaxOutput(2<<20))
-		if len(data) >= 6 && string(data[:6]) == "ZDD1\x00\x01" {
+		if len(data) >= 6 && (string(data[:6]) == "ZDD1\x00\x01" || string(data[:6]) == "ZDD1\x00\x02") {
 			base := t.TempDir()
 			_ = os.WriteFile(filepath.Join(base, "a.txt"), []byte("alpha beta gamma"), 0o644)
 			_ = PatchDir(base, filepath.Join(t.TempDir(), "out"), data, WithMaxMemory(2<<20), WithMaxOutput(2<<20), WithWorkers(2))

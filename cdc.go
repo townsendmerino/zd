@@ -20,7 +20,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -118,25 +117,25 @@ func foldCaseKey(s string) string {
 	if !hasNonASCII {
 		return strings.ToLower(s)
 	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if r < utf8.RuneSelf {
-			if r >= 'A' && r <= 'Z' {
-				r += 'a' - 'A'
-			}
-			b.WriteByte(byte(r))
-			continue
-		}
-		canon := r
-		for f := unicode.SimpleFold(r); f != r && f != 0; f = unicode.SimpleFold(f) {
-			if f < canon {
-				canon = f
+	// Replace any path component containing non-ASCII bytes with "*" so NFC vs NFD
+	// ("caf\u00e9" vs "cafe\u0301") and multi-rune Unicode case folds ("ß" vs "SS")
+	// always land in the same parent directory bucket for os.SameFile verification.
+	parts := strings.Split(s, "/")
+	for i, p := range parts {
+		nonASCII := false
+		for j := range len(p) {
+			if p[j] >= utf8.RuneSelf {
+				nonASCII = true
+				break
 			}
 		}
-		b.WriteRune(canon)
+		if nonASCII {
+			parts[i] = "*"
+		} else {
+			parts[i] = strings.ToLower(p)
+		}
 	}
-	return b.String()
+	return strings.Join(parts, "/")
 }
 
 // walkTreeMeta performs a fast metadata-only os.OpenRoot walk in deterministic sorted order.
@@ -1008,7 +1007,26 @@ func targetCDCBitsForSize(sz uint64) uint {
 }
 
 func isInternalStagingRel(rel string) bool {
-	return strings.HasPrefix(rel, ".zd.donor.")
+	if !strings.HasPrefix(rel, ".zd.donor.") || !strings.HasSuffix(rel, ".tmp") || strings.IndexByte(rel, '/') >= 0 {
+		return false
+	}
+	mid := rel[len(".zd.donor.") : len(rel)-len(".tmp")]
+	dot := strings.IndexByte(mid, '.')
+	if dot <= 0 || len(mid)-(dot+1) != 16 {
+		return false
+	}
+	for i := 0; i < dot; i++ {
+		if mid[i] < '0' || mid[i] > '9' {
+			return false
+		}
+	}
+	for i := dot + 1; i < len(mid); i++ {
+		c := mid[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // removeStaleStagedDonors deletes staged donor files that an earlier receive left in the root
@@ -2069,7 +2087,7 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 			shouldRemove = true
 		} else if it.other && (hasFileConflict(it.rel) || inObstructedDir) {
 			shouldRemove = true
-		} else if !it.isDir && deleteExtraneous && (inObstructedDir || (hasFileConflict(it.rel) && !wantFiles[it.rel])) {
+		} else if !it.isDir && deleteExtraneous && inObstructedDir {
 			shouldRemove = true
 		} else if it.isDir && obstructedDirs[it.rel] {
 			shouldRemove = true
