@@ -160,11 +160,11 @@ httpStats, err := zd.SyncHTTPDir("https://cdn.example.com/releases/latest/", "./
 Usage:
   zd diff       [-1|-2|-3] [-j N] [--max-memory-mb M] [-q] <old_file> <new_file> <patch.zd>
   zd patch      [-j N] [--max-memory-mb M] [-q]            <old_file> <patch.zd> <out_file>
-  zd dir-diff   [-1|-2|-3] [-j N] [--max-memory-mb M] [-q] <old_dir>  <new_dir>  <patch.zdd>
-  zd dir-patch  [-j N] [--delete] [--max-memory-mb M] [-q] <old_dir>  <patch.zdd> <out_dir>
-  zd sync       [-1|-2|-3] [-j N] [--delete] [-e rsh] [--remote-path bin] [--max-memory-mb M] [-q] <src> <dst>
+  zd dir-diff   [-1|-2|-3] [-j N] [--strict-paths] [--max-memory-mb M] [-q] <old_dir>  <new_dir>  <patch.zdd>
+  zd dir-patch  [-j N] [--delete] [--strict-paths] [--max-memory-mb M] [-q] <old_dir>  <patch.zdd> <out_dir>
+  zd sync       [-1|-2|-3] [-j N] [--delete] [--strict-paths] [-e rsh] [--remote-path bin] [--max-memory-mb M] [-q] <src> <dst>
                 (supports local paths, [user@]host:path over SSH, and http(s):// static Range sync)
-  zd http-index [-1|-2|-3] [-j N] [--max-memory-mb M] [-q] <file_or_dir> [out_index]
+  zd http-index [-1|-2|-3] [-j N] [--strict-paths] [--max-memory-mb M] [-q] <file_or_dir> [out_index]
   zd version                                               Print version, toolchain, and SIMD status
   zd help                                                  Show this help text
 ```
@@ -182,7 +182,11 @@ zd http-index ./dist/
 zd sync --delete https://cdn.example.com/dist/ ./local-app/
 ```
 
-> **Note on symlinks & `--delete`:** `zd` operates strictly on regular files and directories within `os.Root` containment (skipping symlinks and special device nodes during scans). Under `--delete` / `WithDelete(true)`, existing destination symlinks and their ancestor directories are left intact unless they obstruct a path required by the target tree.
+> **Semantics, permissions, & operational limits:**
+> - **Directory mirroring (`zd sync <src> <dst>`):** `zd sync` always mirrors the *contents* of `<src>` directly into `<dst>` regardless of whether `<src>` ends with a trailing `/` (unlike `rsync`, where omitting a trailing `/` creates `<dst>/<basename(src)>`). Identical or nested `<src>` and `<dst>` directories are rejected up front.
+> - **Symlinks & `--delete`:** `zd` operates strictly on regular files and directories within `os.Root` containment (skipping symlinks, special device nodes, and non-portable path names with a warning unless `--strict-paths` is passed). Under `--delete` / `WithDelete(true)`, existing destination symlinks and their ancestor directories are left intact with their permissions preserved unless they obstruct a path required by the target tree.
+> - **Permissions & special bits:** Regular file and directory permission bits (`0000`–`0777`) are preserved verbatim. `setuid`, `setgid`, and `sticky` bits (`07000`) are carried in manifests/bundles and applied when running as `root` (`euid == 0`).
+> - **Live mutations, timeouts, & bounds:** If a source file changes or disappears mid-transfer during `zd sync`, `zd` logs a warning, skips that file without disturbing any existing destination copy, and finishes transferring the remaining tree. Wire streams enforce a 5-minute idle I/O timeout by default (`WithIOTimeout`), up to `1,048,576` entries per tree, and cumulative extracted output bounded by `128 × WithMaxMemory` (`WithMaxOutput` to override).
 
 ---
 
@@ -219,6 +223,8 @@ Reproducible via `GOEXPERIMENT=simd go run ./internal/zdbench` (every output ver
 | `xdelta3 -1` (C) | 6,351.76 KB | 40.65% | 1,238.8 ms | 12 MB/s | 188.2 ms | 81 MB/s |
 | `xdelta3 -9` (C) | 5,789.57 KB | 37.05% | 2,471.9 ms | 6 MB/s | 162.1 ms | 94 MB/s |
 | `bsdiff 4.3` / `bspatch` (C) | 5,008.07 KB | 32.05% | 11,918.3 ms | 1 MB/s | 275.2 ms | 55 MB/s |
+
+> **Level selection note:** Workloads A and B measure cross-release upgrades. On near-identical same-source rebuilds (e.g. a two-line edit plus version string where relocations shift across `1 MiB` vs. `2 MiB` windows), `-1` can occasionally produce a smaller patch than `-2`/`-3` while running significantly faster.
 
 ### 2. Binary Diff & Patch Memory Footprint (Peak RSS)
 

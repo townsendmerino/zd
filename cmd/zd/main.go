@@ -18,7 +18,6 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/townsendmerino/zd"
@@ -193,7 +192,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), notifySignals()...)
 	defer stop()
 	// Restore default OS signal termination immediately after the first Ctrl-C / SIGTERM cancels ctx.
 	stopReset := context.AfterFunc(ctx, stop)
@@ -221,6 +220,7 @@ func main() {
 	best := fs.Bool("3", false, "Best level (-3)")
 	workers := fs.Int("j", runtime.NumCPU(), "Worker goroutines")
 	del := fs.Bool("delete", false, "Delete extraneous files in destination")
+	strictPaths := fs.Bool("strict-paths", false, "Fail instead of skipping non-portable relative paths")
 	rsh := fs.String("e", "ssh", "Remote shell command for SSH endpoints")
 	remoteBin := fs.String("remote-path", "zd", "Remote zd binary path for SSH endpoints")
 	maxMemMB := fs.Int64("max-memory-mb", 2048, "Maximum memory budget in MiB")
@@ -238,10 +238,16 @@ func main() {
 		zd.WithLevel(level),
 		zd.WithWorkers(*workers),
 		zd.WithDelete(*del),
+		zd.WithStrictPaths(*strictPaths),
 		zd.WithMaxMemory(maxMem),
 		zd.WithRemoteShell(*rsh),
 		zd.WithRemoteBinary(*remoteBin),
 		zd.WithContext(ctx),
+	}
+	if !*quiet {
+		opts = append(opts, zd.WithWarningHandler(func(msg string) {
+			fmt.Fprintln(os.Stderr, msg)
+		}))
 	}
 	args := fs.Args()
 	t0 := time.Now()
@@ -437,6 +443,7 @@ func runServerMode(ctx context.Context, args []string) {
 	def := fs.Bool("2", false, "Default")
 	best := fs.Bool("3", false, "Best")
 	del := fs.Bool("delete", false, "Delete extraneous destination files")
+	strictPaths := fs.Bool("strict-paths", false, "Fail instead of skipping non-portable relative paths")
 	maxMemMB := fs.Int64("max-memory-mb", 2048, "Maximum memory budget in MiB")
 	normArgs, _ := hoistFlags(args)
 	_ = fs.Parse(normArgs)
@@ -450,6 +457,7 @@ func runServerMode(ctx context.Context, args []string) {
 	opts := []zd.Option{
 		zd.WithLevel(level),
 		zd.WithDelete(*del),
+		zd.WithStrictPaths(*strictPaths),
 		zd.WithMaxMemory(clampMaxMemoryMB(*maxMemMB)),
 		zd.WithContext(ctx),
 	}
@@ -506,6 +514,7 @@ Flags:
   -1, -2, -3           Compression & delta search level: Fast (-1), Default (-2), Best (-3)
   -j N                 Worker goroutines (default: NumCPU)
   --delete             Delete extraneous destination files/directories during dir-patch or sync
+  --strict-paths       Fail instead of skipping non-portable relative paths during directory scans
   -e <rsh>             Remote shell command for SSH endpoints (default: "ssh")
   --remote-path <bin>  Remote zd executable path for SSH endpoints (default: "zd")
   --max-memory-mb <M>  Maximum single-buffer / tree payload budget in MiB (default: 2048)

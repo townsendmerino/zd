@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/townsendmerino/zd/internal/cdf"
 	"github.com/townsendmerino/zd/internal/delta"
@@ -54,6 +56,8 @@ var (
 	// ErrDirNotEmpty is returned, before the destination is modified, when a file must take
 	// the place of a destination directory that still has contents and WithDelete is off.
 	ErrDirNotEmpty = errors.New("zd: destination directory is not empty and must become a file (retry with WithDelete)")
+	// ErrInvalidPath indicates a relative path outside zd's portable path rules when strict path validation is enabled.
+	ErrInvalidPath = errors.New("zd: unsupported relative path")
 )
 
 var crcTab = crc32.MakeTable(crc32.Castagnoli)
@@ -351,16 +355,22 @@ func (v *pathOrderValidator) CheckRoot(root *os.Root) error {
 	return nil
 }
 
+const defaultWireIOTimeout = 5 * time.Minute
+
 type config struct {
-	level       int
-	workers     int
-	maxMemory   int64
-	maxOutput   int64
-	deleteDst   bool
-	remoteShell string
-	remoteBin   string
-	httpClient  *http.Client
-	ctx         context.Context
+	level        int
+	workers      int
+	maxMemory    int64
+	maxOutput    int64
+	deleteDst    bool
+	strictPaths  bool
+	warnFn       func(string)
+	ioTimeout    time.Duration
+	ioTimeoutSet bool
+	remoteShell  string
+	remoteBin    string
+	httpClient   *http.Client
+	ctx          context.Context
 }
 
 func defaultConfig() config {
@@ -418,6 +428,19 @@ func (c *config) ctxErr() error {
 	return c.ctx.Err()
 }
 
+func (c *config) warnf(format string, args ...any) {
+	if c.warnFn != nil {
+		c.warnFn(fmt.Sprintf(format, args...))
+	}
+}
+
+func (c *config) effectiveIOTimeout() time.Duration {
+	if c.ioTimeoutSet {
+		return c.ioTimeout
+	}
+	return defaultWireIOTimeout
+}
+
 // Option configures Diff, Patch, DiffDir, PatchDir, and Sync operations.
 type Option func(*config)
 
@@ -451,6 +474,27 @@ func WithHTTPClient(hc *http.Client) Option { return func(c *config) { c.httpCli
 // WithContext binds cancellation and deadlines across local, SSH, and HTTP operations.
 func WithContext(ctx context.Context) Option {
 	return func(c *config) { c.ctx = ctx }
+}
+
+// WithStrictPaths makes directory scans fail with ErrInvalidPath on non-portable relative paths
+// (such as colons, backslashes, control characters, or invalid UTF-8) instead of skipping them.
+func WithStrictPaths(enable bool) Option {
+	return func(c *config) { c.strictPaths = enable }
+}
+
+// WithWarningHandler registers an optional callback receiving human-readable warnings for non-fatal
+// conditions such as skipped non-portable paths or source files modified concurrently during sync.
+func WithWarningHandler(fn func(string)) Option {
+	return func(c *config) { c.warnFn = fn }
+}
+
+// WithIOTimeout sets the per-operation idle I/O timeout for 2-party wire sync streams
+// (defaults to 5 minutes when unset; pass 0 to disable the idle watchdog).
+func WithIOTimeout(d time.Duration) Option {
+	return func(c *config) {
+		c.ioTimeout = d
+		c.ioTimeoutSet = true
+	}
 }
 
 type codecWS struct {

@@ -364,7 +364,7 @@ func SyncHTTPFile(remoteFileURL, localPath string, opts ...Option) (HTTPStats, e
 			}
 		}()
 		if st, lErr := pRoot.Lstat(baseName); lErr == nil && st.Mode().IsRegular() {
-			existingPerm = st.Mode().Perm()
+			existingPerm = effectiveApplyMode(st.Mode())
 			existingSize = st.Size()
 			if existingSize >= 0 && existingSize <= cfg.maxMemory {
 				haveExistingRegular = true
@@ -815,8 +815,7 @@ func SyncHTTPDir(baseURL, localDstDir string, opts ...Option) (HTTPStats, error)
 		if li, okL := byPath[relP]; okL && !localEntries[li].Mode.IsDir() &&
 			int(localEntries[li].Size) == re.size &&
 			localEntries[li].CRC32 == re.crc &&
-			localEntries[li].Digest == re.digest &&
-			localEntries[li].Mode.Perm() == re.mode.Perm() {
+			localEntries[li].Digest == re.digest {
 			re.unchanged = true
 		}
 
@@ -916,11 +915,16 @@ func SyncHTTPDir(baseURL, localDstDir string, opts ...Option) (HTTPStats, error)
 		}
 		wantFiles[re.path] = true
 		if li, okP := byPath[re.path]; okP && !localEntries[li].Mode.IsDir() && int(localEntries[li].Size) == re.size &&
-			localEntries[li].CRC32 == re.crc && localEntries[li].Digest == re.digest &&
-			localEntries[li].Mode.Perm() == re.mode.Perm() {
+			localEntries[li].CRC32 == re.crc && localEntries[li].Digest == re.digest {
+			nat := filepath.FromSlash(re.path)
 			if localEntries[li].ModTime != re.modTime {
 				mt := time.Unix(re.modTime, 0).UTC()
-				_ = dstRoot.Chtimes(filepath.FromSlash(re.path), mt, mt)
+				_ = dstRoot.Chtimes(nat, mt, mt)
+			}
+			wantMode := effectiveApplyMode(re.mode)
+			if effectiveApplyMode(localEntries[li].Mode) != wantMode ||
+				(isEffectiveRoot() && carriedFileModeBits(localEntries[li].Mode) != carriedFileModeBits(re.mode)) {
+				_ = dstRoot.Chmod(nat, wantMode)
 			}
 			unchangedLocal[li] = true
 			stats.FilesUnchanged++
@@ -1298,14 +1302,13 @@ func SyncHTTPDir(baseURL, localDstDir string, opts ...Option) (HTTPStats, error)
 			return stats, err
 		}
 	}
+	sweepStaleInternalTemps(dstRoot)
 
 	for i := len(dirList) - 1; i >= 0; i-- {
 		nativeDir := filepath.FromSlash(dirList[i].path)
-		if perm := dirList[i].mode.Perm(); perm != 0 {
-			_ = dstRoot.Chmod(nativeDir, perm)
-		}
 		mt := time.Unix(dirList[i].modTime, 0).UTC()
 		_ = dstRoot.Chtimes(nativeDir, mt, mt)
+		_ = dstRoot.Chmod(nativeDir, effectiveApplyMode(dirList[i].mode))
 	}
 	if err := cfg.ctxErr(); err != nil {
 		return stats, err

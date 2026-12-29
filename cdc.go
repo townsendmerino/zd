@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -26,7 +27,26 @@ import (
 const (
 	scanScratchSize = 128 << 10
 	cdcScratchSize  = 256 << 10
+
+	specialModeBits = fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+	scannedModeBits = fs.ModeDir | fs.ModePerm | specialModeBits
 )
+
+var isEffectiveRoot = func() bool {
+	return runtime.GOOS != "windows" && os.Geteuid() == 0
+}
+
+func effectiveApplyMode(m fs.FileMode) fs.FileMode {
+	perm := m.Perm()
+	if isEffectiveRoot() {
+		perm |= m & specialModeBits
+	}
+	return perm
+}
+
+func carriedFileModeBits(m fs.FileMode) fs.FileMode {
+	return m & (fs.ModePerm | specialModeBits)
+}
 
 var scanBufPool = sync.Pool{
 	New: func() any { return new([scanScratchSize]byte) },
@@ -165,13 +185,20 @@ func walkTreeMeta(rootDir string, cfg config) ([]treeEntry, error) {
 			return nil
 		}
 		if !validateRelPath(rel) {
-			return fmt.Errorf("zd: unsupported relative path %q", rel)
+			if cfg.strictPaths {
+				return fmt.Errorf("%w: %q", ErrInvalidPath, rel)
+			}
+			cfg.warnf("zd: skipping unsupported relative path %q", rel)
+			if typ.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		mode := info.Mode() & (fs.ModeDir | fs.ModePerm)
+		mode := info.Mode() & scannedModeBits
 		if typ.IsDir() {
 			entries = append(entries, treeEntry{
 				Path:    rel,
@@ -236,13 +263,20 @@ func scanTreeOpt(rootDir string, keepData bool, cdcBits uint, cfg config) ([]tre
 			return nil
 		}
 		if !validateRelPath(rel) {
-			return fmt.Errorf("zd: unsupported relative path %q", rel)
+			if cfg.strictPaths {
+				return fmt.Errorf("%w: %q", ErrInvalidPath, rel)
+			}
+			cfg.warnf("zd: skipping unsupported relative path %q", rel)
+			if typ.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		mode := info.Mode() & (fs.ModeDir | fs.ModePerm)
+		mode := info.Mode() & scannedModeBits
 		if typ.IsDir() {
 			entries = append(entries, treeEntry{
 				Path:    rel,
@@ -1006,11 +1040,24 @@ func targetCDCBitsForSize(sz uint64) uint {
 	}
 }
 
-func isInternalStagingRel(rel string) bool {
-	if !strings.HasPrefix(rel, ".zd.donor.") || !strings.HasSuffix(rel, ".tmp") || strings.IndexByte(rel, '/') >= 0 {
+func isLowerHex(s string) bool {
+	if len(s) == 0 {
 		return false
 	}
-	mid := rel[len(".zd.donor.") : len(rel)-len(".tmp")]
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDonorTempName(name string) bool {
+	if !strings.HasPrefix(name, ".zd.donor.") || !strings.HasSuffix(name, ".tmp") {
+		return false
+	}
+	mid := name[len(".zd.donor.") : len(name)-len(".tmp")]
 	dot := strings.IndexByte(mid, '.')
 	if dot <= 0 || len(mid)-(dot+1) != 16 {
 		return false
@@ -1020,25 +1067,91 @@ func isInternalStagingRel(rel string) bool {
 			return false
 		}
 	}
-	for i := dot + 1; i < len(mid); i++ {
-		c := mid[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	return isLowerHex(mid[dot+1:])
 }
 
-// removeStaleStagedDonors deletes staged donor files that an earlier receive left in the root
-// when it was killed before it could clean up. Scans skip them, so nothing else ever would.
-func removeStaleStagedDonors(root *os.Root) {
-	ents, err := fs.ReadDir(root.FS(), ".")
-	if err != nil {
+func isWriteTempName(name string) bool {
+	const wantLen = len(".zd.") + 16 + len(".tmp")
+	if len(name) != wantLen || !strings.HasPrefix(name, ".zd.") || !strings.HasSuffix(name, ".tmp") {
+		return false
+	}
+	return isLowerHex(name[len(".zd.") : len(".zd.")+16])
+}
+
+func isInternalTempName(name string) bool {
+	return isWriteTempName(name) || isDonorTempName(name)
+}
+
+func isInternalStagingRel(rel string) bool {
+	if rel == "" {
+		return false
+	}
+	return isInternalTempName(path.Base(rel))
+}
+
+// sweepStaleInternalTemps deletes leftover .zd.<hex>.tmp output files and .zd.donor.<n>.<hex>.tmp
+// staged donors that an earlier run left behind when it was killed outright before cleanup.
+func sweepStaleInternalTemps(root *os.Root) {
+	_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || rel == "." {
+			return nil
+		}
+		if d.Type().IsRegular() && isInternalTempName(d.Name()) {
+			par := path.Dir(rel)
+			if par != "." && par != "" {
+				saved := make(map[string]fs.FileMode, 1)
+				ensureDirOwnerRWX(root, par, saved)
+				_ = root.Remove(filepath.FromSlash(rel))
+				restoreSavedDirModes(root, saved)
+				return nil
+			}
+			_ = root.Remove(filepath.FromSlash(rel))
+		}
+		return nil
+	})
+}
+
+func ensureDirOwnerRWX(root *os.Root, dirSlash string, saved map[string]fs.FileMode) {
+	if dirSlash == "" || dirSlash == "." {
 		return
 	}
-	for _, de := range ents {
-		if name := de.Name(); isInternalStagingRel(name) && strings.HasSuffix(name, ".tmp") && de.Type().IsRegular() {
-			_ = root.Remove(name)
+	nat := filepath.FromSlash(dirSlash)
+	st, err := root.Lstat(nat)
+	if err != nil || !st.IsDir() {
+		return
+	}
+	cur := effectiveApplyMode(st.Mode())
+	if (cur & 0o700) == 0o700 {
+		return
+	}
+	if saved != nil {
+		if _, ok := saved[dirSlash]; !ok {
+			saved[dirSlash] = cur
+		}
+	}
+	_ = root.Chmod(nat, cur|0o700)
+}
+
+func restoreSavedDirModes(root *os.Root, saved map[string]fs.FileMode) {
+	if len(saved) == 0 {
+		return
+	}
+	dirs := make([]string, 0, len(saved))
+	for d := range saved {
+		dirs = append(dirs, d)
+	}
+	slices.SortFunc(dirs, func(a, b string) int {
+		da := strings.Count(a, "/")
+		db := strings.Count(b, "/")
+		if da != db {
+			return cmp.Compare(db, da)
+		}
+		return cmp.Compare(b, a)
+	})
+	for _, d := range dirs {
+		nat := filepath.FromSlash(d)
+		if st, err := root.Lstat(nat); err == nil && st.IsDir() {
+			_ = root.Chmod(nat, saved[d])
 		}
 	}
 }
@@ -1106,8 +1219,11 @@ func renameAliasIfResolvesInRoot(root *os.Root, dirSlash, oldNative, newNative s
 	if oldNative == newNative {
 		return true, nil
 	}
+	var saved map[string]fs.FileMode
 	if dirSlash != "." && dirSlash != "" {
-		_ = root.Chmod(filepath.FromSlash(dirSlash), 0o755)
+		saved = make(map[string]fs.FileMode, 1)
+		ensureDirOwnerRWX(root, dirSlash, saved)
+		defer restoreSavedDirModes(root, saved)
 	}
 	tmpNative := filepath.FromSlash(randomTempName(dirSlash))
 	if err := root.Rename(oldNative, tmpNative); err != nil {
@@ -1129,8 +1245,11 @@ func renameViaTempInRoot(root *os.Root, dirSlash, oldNative, newNative string) e
 	if oldNative == newNative {
 		return nil
 	}
+	var saved map[string]fs.FileMode
 	if dirSlash != "." && dirSlash != "" {
-		_ = root.Chmod(filepath.FromSlash(dirSlash), 0o755)
+		saved = make(map[string]fs.FileMode, 1)
+		ensureDirOwnerRWX(root, dirSlash, saved)
+		defer restoreSavedDirModes(root, saved)
 	}
 	tmpNative := filepath.FromSlash(randomTempName(dirSlash))
 	if err := root.Rename(oldNative, tmpNative); err != nil {
@@ -1536,7 +1655,7 @@ func prepareDirsInRoot(root *os.Root, dirs []string, tracker ...*destAliasTracke
 					return err
 				}
 				if (st.Mode().Perm() & 0o700) != 0o700 {
-					_ = root.Chmod(nativeCur, 0o755)
+					_ = root.Chmod(nativeCur, effectiveApplyMode(st.Mode())|0o700)
 				}
 			} else {
 				if err := tr.checkOrRecordDir(root, cur, nil); err != nil {
@@ -1549,47 +1668,70 @@ func prepareDirsInRoot(root *os.Root, dirs []string, tracker ...*destAliasTracke
 	return nil
 }
 
+// commitStagedTempInRoot atomically publishes tmpNative at dstNative inside root. When the target
+// is expected to be brand new (claimKnown == false), it tries hard-linking first so an unexpected
+// existing file or concurrent case/Unicode collision fails atomically with EEXIST just like O_EXCL,
+// while ensuring dstNative never appears partially written.
+func commitStagedTempInRoot(root *os.Root, tmpNative, dstNative string, claimKnown bool, tr *destAliasTracker) error {
+	if !claimKnown {
+		if err := root.Link(tmpNative, dstNative); err == nil {
+			_ = root.Remove(tmpNative)
+			return nil
+		} else if os.IsExist(err) {
+			if tr != nil {
+				if st, lErr := root.Lstat(dstNative); lErr == nil && st.Mode().IsRegular() {
+					_ = root.Remove(tmpNative)
+					return ErrCorrupt
+				}
+			}
+		} else if tr != nil {
+			if st, lErr := root.Lstat(dstNative); lErr == nil && st.Mode().IsRegular() {
+				_ = root.Remove(tmpNative)
+				return ErrCorrupt
+			}
+		}
+	}
+	if err := root.Rename(tmpNative, dstNative); err != nil {
+		if st, sErr := root.Lstat(dstNative); sErr == nil && st.Mode().IsRegular() {
+			_ = root.Chmod(dstNative, 0o600)
+			if err2 := root.Rename(tmpNative, dstNative); err2 == nil {
+				return nil
+			}
+		}
+		_ = root.Remove(tmpNative)
+		return err
+	}
+	return nil
+}
+
 // writeFileInPreparedDir writes data to relPath assuming parent directory dirSlash has already
-// been created and Lstat-verified via prepareDirsInRoot. It uses a single-syscall O_CREATE|O_EXCL
-// fast path for brand-new files (which never follows terminal symlinks), falling back to an atomic
-// sibling temp file + Rename only when the target path already exists.
+// been created and Lstat-verified via prepareDirsInRoot. Empty 0-byte files use an O_CREATE|O_EXCL
+// fast path; non-empty files always stage to a sibling temp file and publish atomically so no
+// reader or mid-write SIGKILL can ever leave a truncated file under its final name.
 func writeFileInPreparedDir(root *os.Root, dirSlash, relPath string, data []byte, mode fs.FileMode, modUnix int64, tracker ...*destAliasTracker) error {
 	var tr *destAliasTracker
 	if len(tracker) > 0 {
 		tr = tracker[0]
 	}
-	perm := mode.Perm()
-	if perm == 0 {
-		perm = 0o644
-	}
+	applyMode := effectiveApplyMode(mode)
 	dstNative := filepath.FromSlash(relPath)
+	claimKnown := tr.claimKnownFile(relPath)
 
-	if !tr.claimKnownFile(relPath) {
-		f, err := root.OpenFile(dstNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if len(data) == 0 && !claimKnown {
+		f, err := root.OpenFile(dstNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil && os.IsPermission(err) && dirSlash != "." && dirSlash != "" {
-			_ = root.Chmod(filepath.FromSlash(dirSlash), 0o755)
-			f, err = root.OpenFile(dstNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+			ensureDirOwnerRWX(root, dirSlash, nil)
+			f, err = root.OpenFile(dstNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		}
 		if err == nil {
-			var wErr error
-			if len(data) > 0 {
-				_, wErr = f.Write(data)
-			}
-			if wErr == nil {
-				if f.Chmod(perm) != nil {
-					_ = root.Chmod(dstNative, perm)
-				}
-			}
 			cErr := f.Close()
-			if wErr != nil || cErr != nil {
+			if cErr != nil {
 				_ = root.Remove(dstNative)
-				if wErr != nil {
-					return wErr
-				}
 				return cErr
 			}
 			mt := time.Unix(modUnix, 0).UTC()
 			_ = root.Chtimes(dstNative, mt, mt)
+			_ = root.Chmod(dstNative, applyMode)
 			return nil
 		}
 		if !os.IsExist(err) {
@@ -1604,10 +1746,10 @@ func writeFileInPreparedDir(root *os.Root, dirSlash, relPath string, data []byte
 
 	tmpSlash := randomTempName(dirSlash)
 	tmpNative := filepath.FromSlash(tmpSlash)
-	f, err := root.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	f, err := root.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil && os.IsPermission(err) && dirSlash != "." && dirSlash != "" {
-		_ = root.Chmod(filepath.FromSlash(dirSlash), 0o755)
-		f, err = root.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+		ensureDirOwnerRWX(root, dirSlash, nil)
+		f, err = root.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	}
 	if err != nil {
 		return err
@@ -1615,11 +1757,6 @@ func writeFileInPreparedDir(root *os.Root, dirSlash, relPath string, data []byte
 	var wErr error
 	if len(data) > 0 {
 		_, wErr = f.Write(data)
-	}
-	if wErr == nil {
-		if f.Chmod(perm) != nil {
-			_ = root.Chmod(tmpNative, perm)
-		}
 	}
 	cErr := f.Close()
 	if wErr != nil || cErr != nil {
@@ -1631,25 +1768,15 @@ func writeFileInPreparedDir(root *os.Root, dirSlash, relPath string, data []byte
 	}
 	mt := time.Unix(modUnix, 0).UTC()
 	_ = root.Chtimes(tmpNative, mt, mt)
+	_ = root.Chmod(tmpNative, applyMode)
 
-	if err := root.Rename(tmpNative, dstNative); err != nil {
-		if st, sErr := root.Lstat(dstNative); sErr == nil && st.Mode().IsRegular() {
-			_ = root.Chmod(dstNative, 0o644)
-			if err2 := root.Rename(tmpNative, dstNative); err2 == nil {
-				return nil
-			}
-		}
-		_ = root.Remove(tmpNative)
-		return err
-	}
-	return nil
+	return commitStagedTempInRoot(root, tmpNative, dstNative, claimKnown, tr)
 }
 
 // copyFileInPreparedDir streams srcRel (of exact expectedSize) from srcRoot to dstRel in dstRoot
 // using a pooled 128 KiB scratch buffer without buffering large files on the heap.
-// The copy is checked against wantCRC before it replaces anything: on a mismatch the function
-// returns mismatchErr and whatever was at dstRel beforehand is left exactly as it was. Checking
-// after the rename would already have destroyed the previous version of the destination.
+// The copy is written to a temporary file and checked against wantCRC before it is published:
+// on a mismatch or mid-copy kill, dstRel either holds its previous version or does not exist at all.
 func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64, wantCRC uint32, mismatchErr error, dstRoot *os.Root, dirSlash, dstRel string, mode fs.FileMode, modUnix int64, tracker ...*destAliasTracker) error {
 	if expectedSize == 0 {
 		if wantCRC != 0 {
@@ -1701,36 +1828,15 @@ func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64,
 		return writeFileInPreparedDir(dstRoot, dirSlash, dstRel, buf, mode, modUnix, tr)
 	}
 
-	perm := mode.Perm()
-	if perm == 0 {
-		perm = 0o644
-	}
+	applyMode := effectiveApplyMode(mode)
 	dstNative := filepath.FromSlash(dstRel)
-	useDirectExcl := !tr.claimKnownFile(dstRel)
-	writeTarget := dstNative
-	if !useDirectExcl {
-		writeTarget = filepath.FromSlash(randomTempName(dirSlash))
-	}
+	claimKnown := tr.claimKnownFile(dstRel)
+	tmpNative := filepath.FromSlash(randomTempName(dirSlash))
 
-	openOut := func(target string) (*os.File, error) {
-		f, oErr := dstRoot.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-		if oErr != nil && os.IsPermission(oErr) && dirSlash != "." && dirSlash != "" {
-			_ = dstRoot.Chmod(filepath.FromSlash(dirSlash), 0o755)
-			f, oErr = dstRoot.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-		}
-		return f, oErr
-	}
-
-	outF, err := openOut(writeTarget)
-	if err != nil && useDirectExcl && os.IsExist(err) {
-		if tr != nil {
-			if stEx, lErr := dstRoot.Lstat(dstNative); lErr == nil && stEx.Mode().IsRegular() {
-				return ErrCorrupt
-			}
-		}
-		useDirectExcl = false
-		writeTarget = filepath.FromSlash(randomTempName(dirSlash))
-		outF, err = openOut(writeTarget)
+	outF, err := dstRoot.OpenFile(tmpNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil && os.IsPermission(err) && dirSlash != "." && dirSlash != "" {
+		ensureDirOwnerRWX(dstRoot, dirSlash, nil)
+		outF, err = dstRoot.OpenFile(tmpNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	}
 	if err != nil {
 		return err
@@ -1763,39 +1869,21 @@ func copyFileInPreparedDir(srcRoot *os.Root, srcRel string, expectedSize uint64,
 		copyErr = ErrBaseMismatch
 	}
 	if copyErr == nil && crc != wantCRC {
-		// writeTarget is a file this call created (a temp name, or dstRel when it did not
-		// exist), so removing it below cannot take a pre-existing destination with it.
 		copyErr = mismatchErr
-	}
-	if copyErr == nil {
-		if outF.Chmod(perm) != nil {
-			_ = dstRoot.Chmod(writeTarget, perm)
-		}
 	}
 	cErr := outF.Close()
 	if copyErr != nil || cErr != nil {
-		_ = dstRoot.Remove(writeTarget)
+		_ = dstRoot.Remove(tmpNative)
 		if copyErr != nil {
 			return copyErr
 		}
 		return cErr
 	}
 	mt := time.Unix(modUnix, 0).UTC()
-	_ = dstRoot.Chtimes(writeTarget, mt, mt)
+	_ = dstRoot.Chtimes(tmpNative, mt, mt)
+	_ = dstRoot.Chmod(tmpNative, applyMode)
 
-	if !useDirectExcl {
-		if err := dstRoot.Rename(writeTarget, dstNative); err != nil {
-			if stEx, sErr := dstRoot.Lstat(dstNative); sErr == nil && stEx.Mode().IsRegular() {
-				_ = dstRoot.Chmod(dstNative, 0o644)
-				if err2 := dstRoot.Rename(writeTarget, dstNative); err2 == nil {
-					return nil
-				}
-			}
-			_ = dstRoot.Remove(writeTarget)
-			return err
-		}
-	}
-	return nil
+	return commitStagedTempInRoot(dstRoot, tmpNative, dstNative, claimKnown, tr)
 }
 
 // writeFileInRoot atomically writes data to slash-separated relPath inside root via O_EXCL
@@ -1831,7 +1919,7 @@ func mkdirAllInRoot(root *os.Root, relDir string) error {
 				return err
 			}
 			if (st.Mode().Perm() & 0o700) != 0o700 {
-				_ = root.Chmod(nativeCur, 0o755)
+				_ = root.Chmod(nativeCur, effectiveApplyMode(st.Mode())|0o700)
 			}
 		}
 	}
@@ -2058,11 +2146,13 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 			idx += slash + 1
 		}
 	}
+	savedDirModes := make(map[string]fs.FileMode)
+	defer restoreSavedDirModes(root, savedDirModes)
 	for i := range items {
 		if items[i].isDir && (hasFileConflict(items[i].rel) || hasObstructedAncestor(items[i].rel)) {
 			obstructedDirs[items[i].rel] = true
 			if deleteExtraneous {
-				_ = root.Chmod(filepath.FromSlash(items[i].rel), 0o755)
+				ensureDirOwnerRWX(root, items[i].rel, savedDirModes)
 			}
 		}
 	}
@@ -2093,14 +2183,17 @@ func clearTypeConflictsInRoot(root *os.Root, wantDirs map[string]bool, wantFiles
 			shouldRemove = true
 		}
 		if shouldRemove {
+			if it.isDir {
+				ensureDirOwnerRWX(root, it.rel, savedDirModes)
+			}
 			parent := path.Dir(it.rel)
 			if parent != "." && parent != "" {
-				_ = root.Chmod(filepath.FromSlash(parent), 0o755)
+				ensureDirOwnerRWX(root, parent, savedDirModes)
 			}
 			nat := filepath.FromSlash(it.rel)
 			if err := root.Remove(nat); err != nil && !os.IsNotExist(err) {
 				if !it.isDir && !it.other {
-					_ = root.Chmod(nat, 0o666)
+					_ = root.Chmod(nat, 0o600)
 					err = root.Remove(nat)
 				}
 				if err != nil && !os.IsNotExist(err) {
@@ -2294,6 +2387,8 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 	// retained holds the extraneous directories that must stay because an unrepresentable entry
 	// beneath them was kept. Children are visited before their parents.
 	retained := make(map[string]bool)
+	savedDirModes := make(map[string]fs.FileMode)
+	defer restoreSavedDirModes(root, savedDirModes)
 
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
@@ -2342,16 +2437,16 @@ func pruneDestinationRoot(root *os.Root, wantDirs map[string]bool, wantFiles map
 		}
 		if shouldRemove {
 			if it.isDir {
-				_ = root.Chmod(filepath.FromSlash(it.rel), 0o755)
+				ensureDirOwnerRWX(root, it.rel, savedDirModes)
 			}
 			parent := path.Dir(it.rel)
 			if parent != "." && parent != "" {
-				_ = root.Chmod(filepath.FromSlash(parent), 0o755)
+				ensureDirOwnerRWX(root, parent, savedDirModes)
 			}
 			nat := filepath.FromSlash(it.rel)
 			if err := root.Remove(nat); err != nil && !os.IsNotExist(err) {
 				if !it.isDir && !it.other {
-					_ = root.Chmod(nat, 0o666)
+					_ = root.Chmod(nat, 0o600)
 					err = root.Remove(nat)
 				}
 				if err != nil && !os.IsNotExist(err) {

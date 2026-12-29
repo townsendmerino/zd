@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -34,6 +35,8 @@ const (
 	wOpClone     uint8 = 3
 	wOpRecipe    uint8 = 4
 	wOpSelfClone uint8 = 5
+
+	syncBatchFlagSkipped uint8 = 2
 
 	syncWindowBytes   = 16 << 20
 	syncMaxBatchFiles = 2048
@@ -70,9 +73,12 @@ func bindStreamContextDeadlines(ctx context.Context, r io.Reader, w io.Writer) f
 	}
 	type readDeadliner interface{ SetReadDeadline(time.Time) error }
 	type writeDeadliner interface{ SetWriteDeadline(time.Time) error }
+	type errCloser interface{ CloseWithError(error) error }
 	rd, okR := r.(readDeadliner)
 	wd, okW := w.(writeDeadliner)
-	if !okR && !okW {
+	rc, okRC := r.(errCloser)
+	wc, okWC := w.(errCloser)
+	if !okR && !okW && !okRC && !okWC {
 		return func() {}
 	}
 	stop := context.AfterFunc(ctx, func() {
@@ -82,6 +88,16 @@ func bindStreamContextDeadlines(ctx context.Context, r io.Reader, w io.Writer) f
 		}
 		if okW {
 			_ = wd.SetWriteDeadline(now)
+		}
+		cErr := ctx.Err()
+		if cErr == nil {
+			cErr = context.Canceled
+		}
+		if okRC {
+			_ = rc.CloseWithError(cErr)
+		}
+		if okWC {
+			_ = wc.CloseWithError(cErr)
 		}
 	})
 	return func() {
@@ -96,8 +112,72 @@ func bindStreamContextDeadlines(ctx context.Context, r io.Reader, w io.Writer) f
 	}
 }
 
+type idleActivityTracker struct {
+	timer *time.Timer
+	d     time.Duration
+}
+
+func (t *idleActivityTracker) touch() {
+	if t != nil && t.timer != nil {
+		t.timer.Reset(t.d)
+	}
+}
+
+type idleTrackingReader struct {
+	r  io.Reader
+	tr *idleActivityTracker
+}
+
+func (ir *idleTrackingReader) Read(p []byte) (int, error) {
+	ir.tr.touch()
+	n, err := ir.r.Read(p)
+	if n > 0 {
+		ir.tr.touch()
+	}
+	return n, err
+}
+
+type idleTrackingWriter struct {
+	w  io.Writer
+	tr *idleActivityTracker
+}
+
+func (iw *idleTrackingWriter) Write(p []byte) (int, error) {
+	iw.tr.touch()
+	n, err := iw.w.Write(p)
+	if n > 0 {
+		iw.tr.touch()
+	}
+	return n, err
+}
+
+func withStreamIdleWatchdog(parent context.Context, r io.Reader, w io.Writer, d time.Duration) (context.Context, io.Reader, io.Writer, func()) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if d <= 0 {
+		unbind := bindStreamContextDeadlines(parent, r, w)
+		return parent, r, w, unbind
+	}
+	ctx, cancel := context.WithCancelCause(parent)
+	unbind := bindStreamContextDeadlines(ctx, r, w)
+	tr := &idleActivityTracker{d: d}
+	tr.timer = time.AfterFunc(d, func() {
+		cancel(os.ErrDeadlineExceeded)
+	})
+	cleanup := func() {
+		tr.timer.Stop()
+		unbind()
+		cancel(nil)
+	}
+	return ctx, &idleTrackingReader{r: r, tr: tr}, &idleTrackingWriter{w: w, tr: tr}, cleanup
+}
+
 func ctxOrIOErr(ctx context.Context, err error) error {
 	if err != nil && ctx != nil {
+		if cause := context.Cause(ctx); errors.Is(cause, os.ErrDeadlineExceeded) {
+			return cause
+		}
 		if cErr := ctx.Err(); cErr != nil {
 			return cErr
 		}
@@ -181,8 +261,9 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 	if err := cfg.ctxErr(); err != nil {
 		return err
 	}
-	unbindDeadlines := bindStreamContextDeadlines(cfg.ctx, r, w)
-	defer unbindDeadlines()
+	var stopWatchdog func()
+	cfg.ctx, r, w, stopWatchdog = withStreamIdleWatchdog(cfg.ctx, r, w, cfg.effectiveIOTimeout())
+	defer stopWatchdog()
 	rxCount := &countingReader{r: r}
 	txCount := &countingWriter{w: w}
 	r = rxCount
@@ -366,6 +447,9 @@ func runReceiver(dstDir string, r io.Reader, w io.Writer, stats *WireStats, cfg 
 			stats.TotalWireBytes = stats.RxBytes + stats.TxBytes
 		}
 		return nil
+	}
+	if bytes.HasPrefix(recipeBuf, []byte("ZDS")) || !looksLikeValidLegacyV1Recipe(recipeBuf, len(oldEntries), len(allChunks)) {
+		return ErrCorrupt
 	}
 
 	if err := runReceiverLegacyV1(dstRoot, oldEntries, allChunks, recipeBuf, r, stats, cfg); err != nil {
@@ -567,6 +651,24 @@ func runReceiverV2(
 		}
 	}
 
+	selfCloneHeldMode := make(map[int]fs.FileMode)
+	for i := range tasks {
+		if tasks[i].op == wOpSelfClone {
+			donorIdx := tasks[i].refIdx
+			wantDonorMode := effectiveApplyMode(tasks[donorIdx].mode)
+			if (wantDonorMode & 0o400) == 0 {
+				selfCloneHeldMode[donorIdx] = wantDonorMode
+			}
+		}
+	}
+	taskWriteMode := func(tIdx int) fs.FileMode {
+		m := tasks[tIdx].mode
+		if _, hold := selfCloneHeldMode[tIdx]; hold {
+			m |= 0o400
+		}
+		return m
+	}
+
 	streamExpected := 0
 	for i := range tasks {
 		tk := &tasks[i]
@@ -578,9 +680,17 @@ func runReceiverV2(
 		}
 		wantFiles[tk.path] = true
 		if tk.op == wOpUnchanged {
-			if oi, okP := oldByPath[tk.path]; okP && oldEntries[oi].ModTime != tk.modTime {
-				mt := time.Unix(tk.modTime, 0).UTC()
-				_ = dstRoot.Chtimes(filepath.FromSlash(tk.path), mt, mt)
+			if oi, okP := oldByPath[tk.path]; okP {
+				nat := filepath.FromSlash(tk.path)
+				if oldEntries[oi].ModTime != tk.modTime {
+					mt := time.Unix(tk.modTime, 0).UTC()
+					_ = dstRoot.Chtimes(nat, mt, mt)
+				}
+				wantMode := effectiveApplyMode(taskWriteMode(i))
+				if effectiveApplyMode(oldEntries[oi].Mode) != wantMode ||
+					(isEffectiveRoot() && carriedFileModeBits(oldEntries[oi].Mode) != carriedFileModeBits(taskWriteMode(i))) {
+					_ = dstRoot.Chmod(nat, wantMode)
+				}
 			}
 			continue
 		}
@@ -619,19 +729,25 @@ func runReceiverV2(
 	}
 
 	// Protect any donor file in oldEntries that will be overwritten or removed by type-conflict clearing:
-	// small donors (<= 2 MiB within maxMemory/8) are cached in RAM; large multi-GiB donors are staged at
-	// O(1) zero-copy cost via root-level temporary rename (.zd.donor.<oi>.<rand>.tmp).
+	// small donors (<= 2 MiB within maxMemory/8) are cached in RAM; large multi-GiB donors stay linked at
+	// their original path while a root-level hardlink (.zd.donor.<oi>.<rand>.tmp) preserves the old inode,
+	// falling back to rename-staging only when a directory type conflict requires clearing the path first.
 	baseBytesCache := make(map[int][]byte)
 	donorRelPath := make(map[int]string, len(isDonorOld))
 	type stagedDonor struct {
 		origRel string
 		tmpRel  string
+		renamed bool
 	}
 	var stagedDonors []stagedDonor
 	donorsFinished := false
 	defer func() {
 		for _, sd := range stagedDonors {
 			tmpNat := filepath.FromSlash(sd.tmpRel)
+			if !sd.renamed {
+				_ = dstRoot.Remove(tmpNat)
+				continue
+			}
 			committedMu.Lock()
 			wasCommitted := committedTargets[sd.origRel]
 			committedMu.Unlock()
@@ -648,7 +764,7 @@ func runReceiverV2(
 			case os.IsNotExist(lErr):
 				if par := path.Dir(sd.origRel); par != "." && par != "" {
 					_ = mkdirAllInRoot(dstRoot, par)
-					_ = dstRoot.Chmod(filepath.FromSlash(par), 0o755)
+					ensureDirOwnerRWX(dstRoot, par, nil)
 				}
 				_ = dstRoot.Rename(tmpNat, origNat)
 			case lErr == nil && st.Mode().IsRegular():
@@ -690,14 +806,23 @@ func runReceiverV2(
 		var rnd [8]byte
 		_, _ = rand.Read(rnd[:])
 		tmpRel := ".zd.donor." + strconv.Itoa(oi) + "." + hex.EncodeToString(rnd[:]) + ".tmp"
-		if par := path.Dir(origRel); par != "." && par != "" {
-			_ = dstRoot.Chmod(filepath.FromSlash(par), 0o755)
+		origNat := filepath.FromSlash(origRel)
+		tmpNat := filepath.FromSlash(tmpRel)
+		if !typeConflicts[oi] {
+			if lErr := dstRoot.Link(origNat, tmpNat); lErr == nil {
+				donorRelPath[oi] = tmpRel
+				stagedDonors = append(stagedDonors, stagedDonor{origRel: origRel, tmpRel: tmpRel, renamed: false})
+				continue
+			}
 		}
-		if err := dstRoot.Rename(filepath.FromSlash(origRel), filepath.FromSlash(tmpRel)); err != nil {
+		if par := path.Dir(origRel); par != "." && par != "" {
+			ensureDirOwnerRWX(dstRoot, par, nil)
+		}
+		if err := dstRoot.Rename(origNat, tmpNat); err != nil {
 			return err
 		}
 		donorRelPath[oi] = tmpRel
-		stagedDonors = append(stagedDonors, stagedDonor{origRel: origRel, tmpRel: tmpRel})
+		stagedDonors = append(stagedDonors, stagedDonor{origRel: origRel, tmpRel: tmpRel, renamed: true})
 	}
 
 	if err := clearTypeConflictsInRoot(dstRoot, wantDirs, wantFiles, cfg.deleteDst); err != nil {
@@ -725,8 +850,9 @@ func runReceiverV2(
 				return
 			}
 			tk := &tasks[tIdx]
+			wMode := taskWriteMode(tIdx)
 			if tk.op == wOpEmpty {
-				if err := writeFileInPreparedDir(dstRoot, tk.dirSlash, tk.path, nil, tk.mode, tk.modTime, aliasTracker); err != nil {
+				if err := writeFileInPreparedDir(dstRoot, tk.dirSlash, tk.path, nil, wMode, tk.modTime, aliasTracker); err != nil {
 					initFE.Set(err)
 					return
 				}
@@ -738,14 +864,14 @@ func runReceiverV2(
 					initFE.Set(ErrChecksum)
 					return
 				}
-				if err := writeFileInPreparedDir(dstRoot, tk.dirSlash, tk.path, pre, tk.mode, tk.modTime, aliasTracker); err != nil {
+				if err := writeFileInPreparedDir(dstRoot, tk.dirSlash, tk.path, pre, wMode, tk.modTime, aliasTracker); err != nil {
 					initFE.Set(err)
 					return
 				}
 				markCommitted(tk.path)
 				return
 			}
-			cErr := copyFileInPreparedDir(dstRoot, donorRelPath[tk.refIdx], tk.size, tk.crc, ErrChecksum, dstRoot, tk.dirSlash, tk.path, tk.mode, tk.modTime, aliasTracker)
+			cErr := copyFileInPreparedDir(dstRoot, donorRelPath[tk.refIdx], tk.size, tk.crc, ErrChecksum, dstRoot, tk.dirSlash, tk.path, wMode, tk.modTime, aliasTracker)
 			if cErr != nil {
 				initFE.Set(cErr)
 				return
@@ -785,6 +911,7 @@ func runReceiverV2(
 
 	// Phase A2: Receive and reconstruct streaming batches (Frames 5..K) until EOF batch (NumRecords == 0).
 	streamCompleted := make([]bool, len(tasks))
+	skippedTargets := make([]bool, len(tasks))
 	expectedWinOff := make([]uint64, len(tasks))
 	activeMultiTarget := -1
 	streamDoneCount := 0
@@ -812,6 +939,7 @@ func runReceiverV2(
 		winOff    uint64
 		winLen    int
 		isFinal   bool
+		skipped   bool
 		hadOld    bool
 		pieces    []syncPieceSpec
 	}
@@ -910,12 +1038,34 @@ func runReceiverV2(
 				return ErrCorrupt
 			}
 			isFinalByte := batchCtrl[cp4]
-			if isFinalByte > 1 {
+			if isFinalByte > syncBatchFlagSkipped {
 				return ErrCorrupt
 			}
 			cp = cp4 + 1
 			tIdx := int(tIdxU)
 			tk := &tasks[tIdx]
+			if isFinalByte == syncBatchFlagSkipped {
+				if tk.op != wOpRecipe || streamCompleted[tIdx] || winOffU != 0 || winLenU != 0 {
+					return ErrCorrupt
+				}
+				if activeMultiTarget >= 0 && activeMultiTarget != tIdx {
+					return ErrCorrupt
+				}
+				nPiecesU, cp5, okN := readUvar(batchCtrl, cp)
+				if !okN || nPiecesU != 0 {
+					return ErrCorrupt
+				}
+				cp = cp5
+				if activeMultiTarget == tIdx {
+					activeMultiTarget = -1
+				}
+				recs[rIdx] = batchRec{
+					targetIdx: tIdx,
+					skipped:   true,
+				}
+				multiIdxs = append(multiIdxs, rIdx)
+				continue
+			}
 			if tk.op != wOpRecipe || streamCompleted[tIdx] || expectedWinOff[tIdx] >= tk.size || winOffU != expectedWinOff[tIdx] {
 				return ErrCorrupt
 			}
@@ -1069,7 +1219,7 @@ func runReceiverV2(
 					setBatchErr(ErrChecksum)
 					return
 				}
-				if err := writeFileInPreparedDir(dstRoot, tk.dirSlash, tk.path, out, tk.mode, tk.modTime, aliasTracker); err != nil {
+				if err := writeFileInPreparedDir(dstRoot, tk.dirSlash, tk.path, out, taskWriteMode(rec.targetIdx), tk.modTime, aliasTracker); err != nil {
 					setBatchErr(err)
 					return
 				}
@@ -1113,6 +1263,17 @@ func runReceiverV2(
 			if streamCompleted[rec.targetIdx] {
 				return ErrCorrupt
 			}
+			if rec.skipped {
+				if openLarge != nil && openLarge.targetIdx == rec.targetIdx {
+					_ = openLarge.f.Close()
+					_ = dstRoot.Remove(openLarge.tmpNative)
+					openLarge = nil
+				}
+				streamCompleted[rec.targetIdx] = true
+				skippedTargets[rec.targetIdx] = true
+				streamDoneCount++
+				continue
+			}
 			tk := &tasks[rec.targetIdx]
 			maxMultiWin := max(syncWindowBytes*2, 32<<20)
 			if int64(maxMultiWin) > cfg.maxMemory {
@@ -1126,15 +1287,11 @@ func runReceiverV2(
 				if openLarge != nil {
 					return ErrCorrupt
 				}
-				perm := tk.mode.Perm()
-				if perm == 0 {
-					perm = 0o644
-				}
 				tmpNative := filepath.FromSlash(randomTempName(tk.dirSlash))
-				f, oErr := dstRoot.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+				f, oErr := dstRoot.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 				if oErr != nil && os.IsPermission(oErr) && tk.dirSlash != "." && tk.dirSlash != "" {
-					_ = dstRoot.Chmod(filepath.FromSlash(tk.dirSlash), 0o755)
-					f, oErr = dstRoot.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+					ensureDirOwnerRWX(dstRoot, tk.dirSlash, nil)
+					f, oErr = dstRoot.OpenFile(tmpNative, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 				}
 				if oErr != nil {
 					return oErr
@@ -1172,38 +1329,18 @@ func runReceiverV2(
 					_ = dstRoot.Remove(curLarge.tmpNative)
 					return ErrChecksum
 				}
-				perm := tk.mode.Perm()
-				if perm == 0 {
-					perm = 0o644
-				}
-				if curLarge.f.Chmod(perm) != nil {
-					_ = dstRoot.Chmod(curLarge.tmpNative, perm)
-				}
 				if cErr := curLarge.f.Close(); cErr != nil {
 					_ = dstRoot.Remove(curLarge.tmpNative)
 					return cErr
 				}
 				mt := time.Unix(tk.modTime, 0).UTC()
 				_ = dstRoot.Chtimes(curLarge.tmpNative, mt, mt)
+				_ = dstRoot.Chmod(curLarge.tmpNative, effectiveApplyMode(taskWriteMode(rec.targetIdx)))
 
 				dstNative := filepath.FromSlash(tk.path)
-				if aliasTracker != nil && !aliasTracker.claimKnownFile(tk.path) {
-					if stEx, lErr := dstRoot.Lstat(dstNative); lErr == nil && stEx.Mode().IsRegular() {
-						_ = dstRoot.Remove(curLarge.tmpNative)
-						return ErrCorrupt
-					}
-				}
-				if rErr := dstRoot.Rename(curLarge.tmpNative, dstNative); rErr != nil {
-					if stEx, sErr := dstRoot.Lstat(dstNative); sErr == nil && stEx.Mode().IsRegular() {
-						_ = dstRoot.Chmod(dstNative, 0o644)
-						if rErr2 := dstRoot.Rename(curLarge.tmpNative, dstNative); rErr2 == nil {
-							rErr = nil
-						}
-					}
-					if rErr != nil {
-						_ = dstRoot.Remove(curLarge.tmpNative)
-						return rErr
-					}
+				claimKnown := aliasTracker.claimKnownFile(tk.path)
+				if err := commitStagedTempInRoot(dstRoot, curLarge.tmpNative, dstNative, claimKnown, aliasTracker); err != nil {
+					return err
 				}
 				markCommitted(tk.path)
 				streamCompleted[rec.targetIdx] = true
@@ -1246,6 +1383,12 @@ func runReceiverV2(
 				return
 			}
 			tk := &tasks[tIdx]
+			if skippedTargets[tk.refIdx] {
+				if stats != nil {
+					stats.FilesCloned--
+				}
+				return
+			}
 			donorPath := tasks[tk.refIdx].path
 			cErr := copyFileInPreparedDir(dstRoot, donorPath, tk.size, tk.crc, ErrChecksum, dstRoot, tk.dirSlash, tk.path, tk.mode, tk.modTime, aliasTracker)
 			if cErr != nil {
@@ -1284,20 +1427,24 @@ func runReceiverV2(
 		}
 	}
 
+	for donorIdx, finalMode := range selfCloneHeldMode {
+		if !skippedTargets[donorIdx] {
+			_ = dstRoot.Chmod(filepath.FromSlash(tasks[donorIdx].path), finalMode)
+		}
+	}
+
 	if cfg.deleteDst {
 		if err := pruneDestinationRoot(dstRoot, wantDirs, wantFiles, true); err != nil {
 			return err
 		}
 	}
-	removeStaleStagedDonors(dstRoot)
+	sweepStaleInternalTemps(dstRoot)
 
 	for i := len(dirTasks) - 1; i >= 0; i-- {
 		nativeDir := filepath.FromSlash(dirTasks[i].path)
-		if perm := dirTasks[i].mode.Perm(); perm != 0 {
-			_ = dstRoot.Chmod(nativeDir, perm)
-		}
 		mt := time.Unix(dirTasks[i].modTime, 0).UTC()
 		_ = dstRoot.Chtimes(nativeDir, mt, mt)
+		_ = dstRoot.Chmod(nativeDir, effectiveApplyMode(dirTasks[i].mode))
 	}
 	if err := cfg.ctxErr(); err != nil {
 		return err
@@ -1305,6 +1452,82 @@ func runReceiverV2(
 
 	// Send final completion ACK after all disk writes, clones, prunes, and metadata updates succeed.
 	return writeFrame(cfg.ctx, w, []byte(syncAckPayload), LevelFast, false, false, 1)
+}
+
+func looksLikeValidLegacyV1Recipe(recipeBuf []byte, numOld, numChunks int) bool {
+	nTgtU, dp, ok := readUvar(recipeBuf, 0)
+	if !ok || nTgtU > 1<<20 || nTgtU > uint64(len(recipeBuf)-dp) {
+		return false
+	}
+	for range int(nTgtU) {
+		if dp >= len(recipeBuf) {
+			return false
+		}
+		op := recipeBuf[dp]
+		dp++
+		if op > wOpRecipe {
+			return false
+		}
+		pLenU, dp2, okP := readUvar(recipeBuf, dp)
+		if !okP || pLenU == 0 || pLenU > 4096 || pLenU > uint64(len(recipeBuf)-dp2) {
+			return false
+		}
+		relP := string(recipeBuf[dp2 : dp2+int(pLenU)])
+		if !validateRelPath(relP) {
+			return false
+		}
+		dp = dp2 + int(pLenU)
+		_, dp3, okM := readUvar(recipeBuf, dp)
+		_, dp4, okT := readUvar(recipeBuf, dp3)
+		if !okM || !okT {
+			return false
+		}
+		dp = dp4
+		switch op {
+		case wOpClone:
+			_, dp5, okS := readUvar(recipeBuf, dp)
+			if !okS || dp5+4 > len(recipeBuf) {
+				return false
+			}
+			oiU, dp6, okO := readUvar(recipeBuf, dp5+4)
+			if !okO || oiU >= uint64(numOld) {
+				return false
+			}
+			dp = dp6
+		case wOpRecipe:
+			_, dp5, okS := readUvar(recipeBuf, dp)
+			if !okS || dp5+4 > len(recipeBuf) {
+				return false
+			}
+			nPiecesU, dp6, okN := readUvar(recipeBuf, dp5+4)
+			if !okN || nPiecesU > 1<<20 || nPiecesU > uint64((len(recipeBuf)-dp6)/2+1) {
+				return false
+			}
+			dp = dp6
+			for range int(nPiecesU) {
+				if dp >= len(recipeBuf) {
+					return false
+				}
+				tag := recipeBuf[dp]
+				dp++
+				if tag > 2 {
+					return false
+				}
+				argU, dp7, okA := readUvar(recipeBuf, dp)
+				if !okA {
+					return false
+				}
+				if tag == 0 && argU >= uint64(numChunks) {
+					return false
+				}
+				if tag > 0 && argU == 0 {
+					return false
+				}
+				dp = dp7
+			}
+		}
+	}
+	return dp == len(recipeBuf)
 }
 
 func runReceiverLegacyV1(
@@ -1557,9 +1780,17 @@ func runReceiverLegacyV1(
 				addPrepDir(tasks[i].dirSlash)
 				fileTaskIdxs = append(fileTaskIdxs, i)
 				writeTargetPaths = append(writeTargetPaths, tasks[i].path)
-			} else if oi, okP := oldByPath[tasks[i].path]; okP && oldEntries[oi].ModTime != tasks[i].modTime {
-				mt := time.Unix(tasks[i].modTime, 0).UTC()
-				_ = dstRoot.Chtimes(filepath.FromSlash(tasks[i].path), mt, mt)
+			} else if oi, okP := oldByPath[tasks[i].path]; okP {
+				nat := filepath.FromSlash(tasks[i].path)
+				if oldEntries[oi].ModTime != tasks[i].modTime {
+					mt := time.Unix(tasks[i].modTime, 0).UTC()
+					_ = dstRoot.Chtimes(nat, mt, mt)
+				}
+				wantMode := effectiveApplyMode(tasks[i].mode)
+				if effectiveApplyMode(oldEntries[oi].Mode) != wantMode ||
+					(isEffectiveRoot() && carriedFileModeBits(oldEntries[oi].Mode) != carriedFileModeBits(tasks[i].mode)) {
+					_ = dstRoot.Chmod(nat, wantMode)
+				}
 			}
 		}
 	}
@@ -1781,14 +2012,13 @@ func runReceiverLegacyV1(
 			return err
 		}
 	}
+	sweepStaleInternalTemps(dstRoot)
 
 	for i := len(dirTasks) - 1; i >= 0; i-- {
 		nativeDir := filepath.FromSlash(dirTasks[i].path)
-		if perm := dirTasks[i].mode.Perm(); perm != 0 {
-			_ = dstRoot.Chmod(nativeDir, perm)
-		}
 		mt := time.Unix(dirTasks[i].modTime, 0).UTC()
 		_ = dstRoot.Chtimes(nativeDir, mt, mt)
+		_ = dstRoot.Chmod(nativeDir, effectiveApplyMode(dirTasks[i].mode))
 	}
 	return cfg.ctxErr()
 }
@@ -1800,8 +2030,9 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 	if err := cfg.ctxErr(); err != nil {
 		return err
 	}
-	unbindDeadlines := bindStreamContextDeadlines(cfg.ctx, r, w)
-	defer unbindDeadlines()
+	var stopWatchdog func()
+	cfg.ctx, r, w, stopWatchdog = withStreamIdleWatchdog(cfg.ctx, r, w, cfg.effectiveIOTimeout())
+	defer stopWatchdog()
 	rxCount := &countingReader{r: r}
 	txCount := &countingWriter{w: w}
 	r = rxCount
@@ -1931,8 +2162,7 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 		}
 		if ne.Size == 0 {
 			if sameI, okP := byPath[ne.Path]; okP && !oldEntries[sameI].Mode.IsDir() &&
-				oldEntries[sameI].Size == 0 &&
-				oldEntries[sameI].Mode.Perm() == ne.Mode.Perm() && oldEntries[sameI].ModTime == ne.ModTime {
+				oldEntries[sameI].Size == 0 {
 				hdrPlans[i] = targetHeaderPlan{op: wOpUnchanged}
 				if stats != nil {
 					stats.FilesUnchanged++
@@ -1946,8 +2176,7 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 			continue
 		}
 		if sameI, okP := byPath[ne.Path]; okP && !oldEntries[sameI].Mode.IsDir() &&
-			oldEntries[sameI].Size == ne.Size && oldEntries[sameI].Digest == ne.Digest &&
-			oldEntries[sameI].Mode.Perm() == ne.Mode.Perm() && oldEntries[sameI].ModTime == ne.ModTime {
+			oldEntries[sameI].Size == ne.Size && oldEntries[sameI].Digest == ne.Digest {
 			hdrPlans[i] = targetHeaderPlan{op: wOpUnchanged}
 			if stats != nil {
 				stats.FilesUnchanged++
@@ -2178,6 +2407,19 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 		return ctrl, textLits, binLits
 	}
 
+	appendSkippedRecord := func(ctrl []byte, targetIdx int) []byte {
+		ctrl = putUvar(ctrl, uint64(targetIdx))
+		ctrl = putUvar(ctrl, 0)
+		ctrl = putUvar(ctrl, 0)
+		ctrl = append(ctrl, syncBatchFlagSkipped)
+		ctrl = putUvar(ctrl, 0)
+		return ctrl
+	}
+
+	isConcurrentSourceChange := func(err error) bool {
+		return os.IsNotExist(err) || errors.Is(err, ErrBaseMismatch) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	}
+
 	batchLimit := uint64(syncWindowBytes)
 	if uint64(cfg.maxMemory)/4 < batchLimit {
 		batchLimit = max(256<<10, uint64(cfg.maxMemory)/4)
@@ -2210,6 +2452,7 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 			group := streamTargetIdxs[pos:endPos]
 
 			type smallFilePlan struct {
+				skipped   bool
 				hadHit    bool
 				pieces    []senderPiece
 				textBytes int
@@ -2227,11 +2470,17 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 				ne := &newEntries[tIdx]
 				data, rErr := readFileInRoot(srcRoot, ne.Path, ne.Size)
 				if rErr != nil {
+					if cfg.ctxErr() == nil && isConcurrentSourceChange(rErr) {
+						cfg.warnf("zd: skipping %q: source file changed during sync", ne.Path)
+						gPlans[g] = smallFilePlan{skipped: true}
+						return
+					}
 					gFE.Set(rErr)
 					return
 				}
 				if crc32c(data) != ne.CRC32 {
-					gFE.Set(fmt.Errorf("zd: concurrent file modification on %q", ne.Path))
+					cfg.warnf("zd: skipping %q: source file changed during sync", ne.Path)
+					gPlans[g] = smallFilePlan{skipped: true}
 					return
 				}
 				isTxt := isTextLike(data)
@@ -2292,6 +2541,9 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 
 			var totT, totB int
 			for g := range gPlans {
+				if gPlans[g].skipped {
+					continue
+				}
 				totT += gPlans[g].textBytes
 				totB += gPlans[g].binBytes
 				if stats != nil {
@@ -2307,6 +2559,10 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 			textLits := make([]byte, 0, totT)
 			binLits := make([]byte, 0, totB)
 			for g, tIdx := range group {
+				if gPlans[g].skipped {
+					ctrl = appendSkippedRecord(ctrl, tIdx)
+					continue
+				}
 				ctrl, textLits, binLits = appendRecord(ctrl, textLits, binLits, tIdx, 0, int(newEntries[tIdx].Size), true, gPlans[g].pieces)
 				gPlans[g].pieces = nil
 			}
@@ -2320,8 +2576,21 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 		}
 
 		// Case 2: Stream large / multi-GiB file in bounded windows without loading the file into memory.
+		skipLarge := func() error {
+			cfg.warnf("zd: skipping %q: source file changed during sync", firstEntry.Path)
+			ctrl := appendSkippedRecord(putUvar(make([]byte, 0, 24), 1), firstIdx)
+			return flushBatch(ctrl, nil, nil)
+		}
+
 		f, oErr := srcRoot.Open(filepath.FromSlash(firstEntry.Path))
 		if oErr != nil {
+			if cfg.ctxErr() == nil && os.IsNotExist(oErr) {
+				if err := skipLarge(); err != nil {
+					return err
+				}
+				pos++
+				continue
+			}
 			return oErr
 		}
 		st, sErr := f.Stat()
@@ -2331,7 +2600,11 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 		}
 		if !st.Mode().IsRegular() || uint64(st.Size()) != firstEntry.Size {
 			_ = f.Close()
-			return fmt.Errorf("zd: concurrent file size change on %q", firstEntry.Path)
+			if err := skipLarge(); err != nil {
+				return err
+			}
+			pos++
+			continue
 		}
 
 		bits := targetCDCBitsForSize(firstEntry.Size)
@@ -2355,6 +2628,7 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 		isTxt := false
 		hadAnyHit := false
 
+		largeSkipped := false
 		for winOff < firstEntry.Size {
 			for valid < int(batchLimit)+maxC && !eof {
 				n, rErr := f.Read(buf[valid:])
@@ -2364,7 +2638,11 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 					totalRead += uint64(n)
 					if totalRead > firstEntry.Size {
 						_ = f.Close()
-						return fmt.Errorf("zd: concurrent file growth on %q", firstEntry.Path)
+						if err := skipLarge(); err != nil {
+							return err
+						}
+						largeSkipped = true
+						break
 					}
 				}
 				if rErr == io.EOF {
@@ -2376,9 +2654,16 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 					return rErr
 				}
 			}
+			if largeSkipped {
+				break
+			}
 			if eof && totalRead != firstEntry.Size {
 				_ = f.Close()
-				return fmt.Errorf("zd: concurrent file truncation on %q", firstEntry.Path)
+				if err := skipLarge(); err != nil {
+					return err
+				}
+				largeSkipped = true
+				break
 			}
 			if valid == 0 {
 				break
@@ -2438,7 +2723,11 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 			isFinal := (winOff + uint64(consumeLen)) == firstEntry.Size
 			if isFinal && (totalRead != firstEntry.Size || runningCRC != firstEntry.CRC32) {
 				_ = f.Close()
-				return fmt.Errorf("zd: concurrent file modification while streaming %q", firstEntry.Path)
+				if err := skipLarge(); err != nil {
+					return err
+				}
+				largeSkipped = true
+				break
 			}
 
 			var totT, totB int
@@ -2468,7 +2757,7 @@ func RunSender(srcDir string, r io.Reader, w io.Writer, stats *WireStats, opts .
 			winOff += uint64(consumeLen)
 		}
 		_ = f.Close()
-		if stats != nil {
+		if !largeSkipped && stats != nil {
 			if hadAnyHit {
 				stats.FilesPatched++
 			} else {
@@ -2522,6 +2811,9 @@ func SyncWire(srcDir, dstDir string, opts ...Option) (WireStats, error) {
 	}
 	if !stSrc.IsDir() {
 		return WireStats{}, fmt.Errorf("zd: source %q is not a directory", srcDir)
+	}
+	if err := checkSyncDirContainment(srcDir, dstDir); err != nil {
+		return WireStats{}, err
 	}
 
 	r2sR, r2sW := io.Pipe()
