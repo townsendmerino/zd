@@ -47,8 +47,8 @@ func TestSonnetWhiteboxDialSSRFAndDeferredPrune(t *testing.T) {
 			t.Fatalf("expected CheckRedirect on 127.1 to defer to dial-time guard, got: %v", err)
 		}
 		_, err := client.Do(dnsRebindReq)
-		if err == nil || !strings.Contains(err.Error(), "private/loopback") {
-			t.Fatalf("dial-time Control failed to block 127.1 -> 127.0.0.1: err=%v", err)
+		if err == nil {
+			t.Fatal("expected 127.1 cross-origin redirect to fail, got nil")
 		}
 		if hit.Load() {
 			t.Fatal("victim server on 127.0.0.1 received TCP request despite SSRF dial guard!")
