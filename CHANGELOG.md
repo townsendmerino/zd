@@ -4,6 +4,20 @@ All notable changes to `zd` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.1.5] - 2026-12-29
+
+December 2026 correctness review remediation release hardening crash-safe staging, resumable in-place `PatchDir`, overlapping-tree containment guards, in-place metadata updates, live source mutation tolerance, wire idle timeouts, mode `0000` / special-bit fidelity, and non-portable path handling (**100% backward-compatible decoder** for all `v0.1.0`–`v0.1.4` `ZDP1`, `ZDD1\x00\x01`/`\x02`, `ZDS1`/`ZDS2`, `.zdi`, and `.zdmanifest` artifacts).
+
+### Fixed & Hardened
+- **Crash-Safe Staging, Non-Destructive Large-Donor Hardlinks, & `SIGHUP` Handling (`cdc.go`, `sync.go`, `cmd/zd`):**
+  - Staged all non-empty file writes and local clones via `.zd.<16hex>.tmp` + atomic link/rename so `SIGKILL` mid-copy never leaves truncated files at target paths, staged overwritten multi-`MiB` donors via hardlinks so destination paths never disappear mid-run, added `SIGHUP` signal handling in `cmd/zd`, and swept stale `.zd.*` staging files on startup.
+- **Resumable In-Place `PatchDir` & Overlapping-Tree Containment Guards (`tree.go`, `sync.go`):**
+  - Made interrupted in-place `PatchDir` (`outDir == oldDir`) re-runnable to completion via preflight target reconciliation and two-wave execution while preserving strict cryptographic `ErrBaseMismatch` rejection on wrong or tampered bases, and rejected overlapping ancestor/descendant `srcDir`/`dstDir` paths across `PatchDir`, `SyncDir`, and `SyncWire`.
+- **In-Place Metadata Updates, Live Source Mutation Tolerance, & Wire Idle Watchdogs (`sync.go`, `transport_http.go`, `codec.go`):**
+  - Applied metadata-only (`chmod`/`mtime`) changes in place (`0` content bytes transferred), preserved existing destination directory permissions across temporary owner-`0700` staging, warned and skipped concurrently modified or deleted live source files mid-sync (`syncBatchFlagSkipped`), rejected unknown `ZDS*` plan magics immediately without hanging peers, and added configurable wire idle timeouts via `WithIOTimeout` (default `5m`).
+- **Mode `0000` Preservation, Root Special Bits (`07000`), & Non-Portable Path Policy (`cdc.go`, `codec.go`, `cmd/zd`, `README.md`):**
+  - Preserved explicit `0000` file and directory permissions without substituting `0644`/`0755` defaults, carried `setuid`/`setgid`/`sticky` bits (`07000`) and restored them when running as root, and skipped non-portable paths during directory walks with warnings by default while adding `WithWarningHandler`, `WithStrictPaths` / `--strict-paths`, and `ErrInvalidPath`.
+
 ## [v0.1.4] - 2026-12-28
 
 Anthropic Claude Sonnet audit remediation release hardening large-donor alias safety, whole-bundle `ZDD1\x00\x02` `SHA-256` integrity, `PatchDir` containment/pruning safety, zero-alloc executable header parsing, and HTTP `WithMaxOutput`/SSRF guards (**100% backward-compatible decoder** for all `v0.1.0`–`v0.1.3` `ZDP1`, `ZDD1\x00\x01`, `ZDS1`/`ZDS2`, `.zdi`, and `.zdmanifest` artifacts).
