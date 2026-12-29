@@ -4,6 +4,23 @@ All notable changes to `zd` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.1.3] - 2026-12-28
+
+Data-safety, symlink-preserving `--delete`, 128-bit entropy/optimal-pricing precision, concurrent hot-directory CRC verification, and transport hardening release (**100% backward-compatible decoder** for all `v0.1.0`–`v0.1.2` `ZDP1`, `ZDD1`, `ZDS1`/`ZDS2`, `.zdi`, and `.zdmanifest` artifacts).
+
+### Fixed & Hardened
+- **Non-Regular Entry Preservation Under `--delete` & Safe Type-Conflict Clearing (`cdc.go`, `tree.go`, `sync.go`, `transport_http.go`, `README.md`):**
+  - Updated `WithDelete(true)` (`--delete`) so destination symlinks and other non-regular entries (which `zd` intentionally skips on source scan) are preserved unless a synced regular file or directory explicitly occupies that path, and preflighted non-empty directory obstructions cleanly with `ErrDirNotEmpty` before mutating disk state.
+  - Fixed nested case-alias directory obstructions (`foldCaseKey`), protected sibling hardlink aliases during overwrite/donor staging, verified pre-commit `CRC-32C` on whole-file clones (`ErrBaseMismatch` / `ErrChecksum`), and automatically cleaned stale `.zd.donor.*.tmp` staging files on startup and directory scans.
+- **Concurrent Hot-Directory `CRC-32C` Verification (`tree.go`, `cdc.go`, `transport_http.go`):**
+  - Added streaming and full-buffer `CRC-32C` re-verification across `DiffDir` (`newRoot` and `oldRoot`) and `BuildHTTPDirIndex` (`streamFastCDCFileCRC`) so concurrent same-size in-place source edits between `scanTree` and payload reading fail cleanly instead of emitting self-contradictory `.zdd` or `.zdmanifest` outputs.
+- **Exact 128-Bit Fixed-Point `log2` Tables & Deadlock-Free Memory Limiting (`internal/delta/delta.go`, `internal/lz/optimal.go`, `codec.go`, `tree.go`):**
+  - Fixed 64-bit fixed-point squaring overflow in `log2FracQ16` (plus `ulog2Q16` counts `>= 2^17`) and `log2FracQ4` using 128-bit `bits.Mul64(m, m)`, improving medium-entropy delta gating and `-2`/`-3` binary LZ token pricing.
+  - Separated base-file and working-output `memLimiter` budgets in `PatchDir` and capped streaming `batchLimit` against `WithMaxMemory` so tight multi-worker memory caps never self-deadlock.
+- **SSH, HTTP `Range`, & Wire Transport Hardening (`transport_ssh.go`, `transport_http.go`, `sync.go`, `cmd/zd`):**
+  - Added `scp`/`rsync`-compatible remote `~/` tilde expansion and post-ACK slow-hangup grace handling in `SyncSSH`, explicit CLI diagnostics for unsupported HTTP write destinations, non-`http`/`https` redirect scheme rejection in `defaultSafeHTTPClient`, `UTF-8` path enforcement in `validateRelPath`, and automatic `SetReadDeadline`/`SetWriteDeadline` context unblocking in `RunSender` and `RunReceiver` against wedged peers.
+  - Expanded CI and adversarial suites with stateful filesystem fault-injection soak tests, concurrent hot-directory `-race` mutation tests, hostile filename / OpenSSH / URL-escaping tests, malicious HTTP `Range` / wedged `ZDS2` peer tests, `8 MiB ± 1 B` `mmap` in-place patch tests, and `50,000,000+` `GOEXPERIMENT=simd` fuzz executions.
+
 ## [v0.1.2] - 2026-12-27
 
 Multi-tens-of-GiB streaming synchronization, intra-transfer `0`-byte duplicate cloning, `O(1)` directory alias canonicalization, and 4-panel Pareto visualization release.
